@@ -40,3 +40,23 @@ def test_detect_onset_finds_step_change():
     res = detect_onset(prom, "payments", "error", fault + timedelta(seconds=40))
     assert res["onset"] is not None
     assert abs((res["onset"] - fault).total_seconds()) <= 15
+
+
+def test_detect_onset_tolerates_earlier_incident_in_lookback():
+    fault = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+    alert = fault + timedelta(seconds=40)
+
+    class Prom:
+        def query_range(self, expr, start, end, step):
+            pts, t = [], start
+            while t <= end:
+                dt = (t - fault).total_seconds()
+                # a previous incident filled most of the lookback, then 3 minutes of recovery
+                v = 0.55 if dt < -180 else (0.0 if dt < 0 else 0.6)
+                pts.append((t.timestamp(), v))
+                t += timedelta(seconds=step)
+            return [({}, pts)]
+
+    res = detect_onset(Prom(), "payments", "error", alert)
+    assert res["onset"] is not None
+    assert abs((res["onset"] - fault).total_seconds()) <= 10

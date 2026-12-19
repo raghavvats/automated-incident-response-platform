@@ -30,6 +30,11 @@ def utc(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, tz=timezone.utc)
 
 
+def _quantile(vals: list[float], q: float) -> float:
+    s = sorted(vals)
+    return s[min(len(s) - 1, int(q * len(s)))]
+
+
 def detect_onset(
     prom: PrometheusClient, service: str, mode: str, alert_start: datetime, lookback_s: int = 600
 ) -> dict:
@@ -46,11 +51,14 @@ def detect_onset(
     pts = rows[0][1]
     base_cutoff = (alert_start - timedelta(seconds=180)).timestamp()
     base_vals = [v for t, v in pts if t <= base_cutoff] or [v for t, v in pts[: max(1, len(pts) // 3)]]
-    baseline = statistics.median(base_vals) if base_vals else 0.0
-    if mode == "error":
-        threshold = max(0.05, baseline * 3 + 0.02)
-    else:
-        threshold = max(0.5, baseline * 2)
+    # A low quantile rather than the median: the lookback may contain an earlier incident.
+    baseline = _quantile(base_vals, 0.2) if base_vals else 0.0
+    at = alert_start.timestamp()
+    alert_vals = [v for t, v in pts if at - 20 <= t <= at + 30] or [v for _, v in pts[-6:]]
+    level = statistics.median(alert_vals)
+    floor = max(0.05, baseline + 0.02) if mode == "error" else max(0.25, baseline * 1.5)
+    # Halfway between normal and the alerting level marks the transition.
+    threshold = max(floor, baseline + 0.5 * (level - baseline))
     # Find the latest exceeding point, then walk backwards through the contiguous anomalous
     # run (tolerating a single non-exceeding sample) to its first point.
     i = len(pts) - 1
@@ -141,7 +149,9 @@ def group_exceptions(
         )
         g["count"] += 1
         g["first_ts"] = min(g["first_ts"], e["_ts_ns"])
-        g["last_ts"] = max(g["last_ts"], e["_ts_ns"])
+        if e["_ts_ns"] >= g["last_ts"]:
+            # keep the newest traceback so line numbers match the currently running code
+            g["last_ts"], g["stack"] = e["_ts_ns"], stack
         if e.get("endpoint"):
             g["endpoints"].add(e["endpoint"])
         if len(g["request_ids"]) < 5 and e.get("request_id"):
@@ -157,6 +167,7 @@ def group_exceptions(
             frames=parse_frames(g["stack"], container_prefix, repo_prefix),
             count=g["count"],
             first_seen=utc(g["first_ts"] / 1e9),
+            last_seen=utc(g["last_ts"] / 1e9),
         )
         meta = {
             "first_seen": utc(g["first_ts"] / 1e9).isoformat(),

@@ -20,7 +20,8 @@ def score_run(label: dict, culprit_sha: str | None, investigation: dict, inciden
     ranking = result.get("ranking") or {}
     engine_shas = [c["sha"] for c in ranking.get("ranked", [])]
     baseline_shas = result.get("baseline_most_recent", [])
-    runbooks = [r["runbook_id"] for r in result.get("runbooks", [])][:k_runbooks]
+    # retrieval returns chunks; several may come from the same runbook
+    runbooks = list(dict.fromkeys(r["runbook_id"] for r in result.get("runbooks", [])))[:k_runbooks]
     hyps = result.get("hypotheses", [])
     verdict = ranking.get("verdict")
     row = {

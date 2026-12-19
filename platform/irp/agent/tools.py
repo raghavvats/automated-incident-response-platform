@@ -162,7 +162,7 @@ class LogsIn(BaseModel):
     level: Literal["error", "warning", "info", "any"] = "error"
     contains: str | None = Field(None, description="Optional substring filter")
     lookback_minutes: float = 5
-    limit: int = 1000
+    limit: int = 500
 
 
 class ExceptionSummary(BaseModel):
@@ -506,14 +506,16 @@ def attach_blame(ctx: ToolContext, sigs: list[ExceptionSignature]) -> None:
     if git is None:
         return
     for sig in sigs:
-        rev = None
+        revs: dict[str, str | None] = {}
         for frame in sig.frames:
             svc = service_of_path(frame.file)
             if svc is None:
                 continue
-            rev = rev or running_revision(ctx, svc, sig.first_seen)
-            if rev:
-                frame.blamed_sha = git.blame_line(rev, frame.file, frame.line)
+            if svc not in revs:
+                # the traceback kept is the newest one, so blame the code running at that time
+                revs[svc] = running_revision(ctx, svc, sig.last_seen or sig.first_seen)
+            if revs[svc]:
+                frame.blamed_sha = git.blame_line(revs[svc], frame.file, frame.line)
 
 
 def build_candidates(ctx: ToolContext, lookback_s: float) -> list[CandidateCommit]:

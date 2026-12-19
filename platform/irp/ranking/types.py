@@ -21,6 +21,7 @@ class ExceptionSignature(BaseModel):
     frames: list[StackFrame] = Field(default_factory=list)  # outermost first, innermost last
     count: int = 1
     first_seen: datetime | None = None
+    last_seen: datetime | None = None
     evidence_id: str | None = None
 
 

@@ -10,7 +10,7 @@ import json
 import logging
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel
 
@@ -270,6 +270,7 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
         inv_id = inv.id
     rec = Recorder(backends, inv_id)
     ctx = ToolContext(incident=snap, backends=backends, investigation_id=inv_id, on_evidence=rec.evidence)
+    ctx.now = min(ctx.now, snap.started_at + timedelta(seconds=settings.analysis_horizon_s))
     llm = OpenAIChat(settings.openai_api_key, settings.openai_model) if use_llm else None
     emb_tokens_before = getattr(backends.embedder, "tokens_used", 0)
     t0 = time.perf_counter()

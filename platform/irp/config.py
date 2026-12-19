@@ -30,6 +30,9 @@ class Settings:
     github_token: str = field(default_factory=lambda: _env("GITHUB_TOKEN"))
     github_repo: str = field(default_factory=lambda: _env("GITHUB_REPO"))
     investigation_delay_s: float = field(default_factory=lambda: float(_env("INVESTIGATION_DELAY_S", "25")))
+    # Telemetry after started_at + horizon is ignored, so re-running an old investigation
+    # analyses the same window instead of whatever happened since.
+    analysis_horizon_s: float = field(default_factory=lambda: float(_env("ANALYSIS_HORIZON_S", "300")))
     correlation_window_s: int = field(default_factory=lambda: int(_env("CORRELATION_WINDOW_S", "600")))
     ranking_config: Path = field(
         default_factory=lambda: Path(_env("RANKING_CONFIG", str(Path(__file__).parent / "ranking" / "ranking.yaml")))
