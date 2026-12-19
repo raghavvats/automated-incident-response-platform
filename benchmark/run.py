@@ -45,7 +45,7 @@ def wait_for_investigation(timeout_s: float) -> tuple[dict, dict]:
 
 
 def run_one(name: str, label: dict, args) -> dict:
-    manifest_path = env.run(name, gap=args.gap, settle=args.settle, warmup=args.cooldown)
+    manifest_path = env.run(name, gap=args.gap, settle=args.settle, warmup=args.cooldown, chase=args.chase)
     manifest = json.loads(manifest_path.read_text())
     steps = {s["id"]: s for s in manifest["steps"]}
     culprit_sha = steps[label["culprit_step"]]["sha"] if label["culprit_step"] else None
@@ -71,7 +71,10 @@ def to_markdown(summary: dict, rows: list[dict], meta: dict) -> str:
 
     e, b = summary["engine"], summary["baseline_most_recent_deployment"]
     lines = [
-        f"# Benchmark results ({meta['finished_at']})", "",
+        f"# Benchmark results: {meta['variant']} variant ({meta['finished_at']})", "",
+        "Variant `standard`: unrelated deploys 30s apart before the fault and one ~40s after it. "
+        "Variant `chaseNs`: the post-fault deploy lands N seconds after the fault, before alerts fire, "
+        "so it is the most recent deploy when the incident opens.", "",
         f"Runs: {summary['runs']} ({summary['code_cause_runs']} code-caused, {summary['non_code_runs']} non-code). "
         f"LLM modes: {', '.join(summary['llm']['modes']) or 'n/a'}. Repeats per scenario: {meta['repeats']}.", "",
         "| Metric | Ranking engine | Most-recent-deployment baseline |", "|---|---|---|",
@@ -111,7 +114,10 @@ def main() -> None:
     p.add_argument("--cooldown", type=float, default=150, help="baseline traffic after reset before each run")
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--k", type=int, default=4)
+    p.add_argument("--chase", type=float, default=None,
+                   help="variant: deploy an unrelated commit this many seconds after the trigger, before alerts fire")
     args = p.parse_args()
+    variant = "standard" if args.chase is None else f"chase{args.chase:g}s"
     labels = yaml.safe_load((ROOT / "labels.yaml").read_text())
     started = datetime.now(timezone.utc)
     rows = []
@@ -122,14 +128,15 @@ def main() -> None:
     env.reset()
     scored = [r for r in rows if "error" not in r]
     summary = aggregate(scored)
-    meta = {"started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
+    meta = {"variant": variant, "started_at": started.isoformat(),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
             "repeats": args.repeats, "k": args.k, "args": vars(args), "errors": len(rows) - len(scored)}
     RESULTS.mkdir(exist_ok=True)
-    stamp = started.strftime("%Y%m%dT%H%M%SZ")
+    stamp = f"{started:%Y%m%dT%H%M%SZ}-{variant}"
     (RESULTS / f"{stamp}.json").write_text(json.dumps({"meta": meta, "summary": summary, "runs": rows}, indent=2))
     md = to_markdown(summary, rows, meta)
     (RESULTS / f"{stamp}.md").write_text(md)
-    (RESULTS / "latest.md").write_text(md)
+    (RESULTS / f"latest-{variant}.md").write_text(md)
     print(md)
 
 

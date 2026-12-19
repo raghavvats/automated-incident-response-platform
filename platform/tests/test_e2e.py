@@ -155,6 +155,45 @@ def test_code_change_incident_end_to_end(session_factory, demo_repo):
         assert pm.data["follow_up_actions"]
 
 
+def test_unrelated_deploy_right_after_culprit_is_not_blamed(session_factory, demo_repo):
+    """An inventory deploy 12s after the faulty payments deploy is the most recent one when
+    alerts fire; the naive baseline blames it, the engine should not."""
+    now = datetime.now(timezone.utc)
+    fault = now - timedelta(seconds=60)
+    d1 = apply_step(demo_repo, GATEWAY_CACHE)
+    culprit = apply_step(demo_repo, PAYMENT_DISCOUNT)
+    chaser = apply_step(demo_repo, INVENTORY_CATALOG)
+    record(session_factory, "gateway", d1, fault - timedelta(seconds=30))
+    record(session_factory, "payments", culprit, fault - timedelta(seconds=1))
+    record(session_factory, "inventory", chaser, fault + timedelta(seconds=11))
+    prom = FakeProm()
+    for svc in ("payments", "orders", "gateway"):
+        prom.set(svc, base_err=0.002, fault_at=fault, fault_err=0.6)
+    prom.set("inventory")
+    loki = FakeLoki()
+    ln_strip = line_of(demo_repo, "services/payments/app.py", "code.strip()")
+    tb = ("Traceback (most recent call last):\n"
+          f'  File "/app/payments/app.py", line {ln_strip}, in apply_discount\n'
+          "AttributeError: 'NoneType' object has no attribute 'strip'\n")
+    loki.add("payments", {"level": "error", "exception": "AttributeError", "stacktrace": tb,
+                          "endpoint": "/charges"}, count=30, ts=fault + timedelta(seconds=5))
+    backends = make_backends(session_factory, demo_repo, prom, loki, FakeJaeger())
+    with session_factory() as s:
+        index_runbooks(s, ROOT / "runbooks", backends.embedder)
+        actions = process_payload(s, AMPayload(status="firing", alerts=[
+            alert("payments", "error_rate", fault + timedelta(seconds=25), 0.6)]), TOPO)
+    inv_id = run_investigation(actions[0]["incident_id"], backends)
+    with session_factory() as s:
+        inv = s.get(Investigation, inv_id)
+        assert inv.status == "completed", inv.error
+        ranked = inv.result["ranking"]["ranked"]
+        assert inv.result["baseline_most_recent"][0] == chaser
+        assert ranked[0]["sha"] == culprit
+        chase = next(c for c in ranked if c["sha"] == chaser)
+        behavioral = next(f for f in chase["features"] if f["name"] == "behavioral")
+        assert behavioral["value"] is None or behavioral["value"] < 0.3
+
+
 def test_non_code_incident_not_attributed(session_factory, demo_repo):
     now = datetime.now(timezone.utc)
     fault = now - timedelta(seconds=60)

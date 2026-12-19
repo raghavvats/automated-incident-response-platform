@@ -541,13 +541,19 @@ def build_candidates(ctx: ToolContext, lookback_s: float) -> list[CandidateCommi
         behavior = []
         if ctx.backends.prom is not None:
             later = [t for t in all_times if t > deployed_at + timedelta(seconds=1)]
+            earlier = [t for t in all_times if t < deployed_at - timedelta(seconds=1)]
             post_end = min([deployed_at + timedelta(seconds=bcfg["post_window_s"]), ctx.now, *later[:1]])
+            # Before/after windows stop at neighbouring deploys so one deploy's effect is not
+            # attributed to the next one.
             pre_s = bcfg["pre_window_s"]
+            if earlier:
+                pre_s = min(pre_s, int((deployed_at - earlier[-1]).total_seconds()))
             since_onset = (deployed_at - onset).total_seconds()
             if since_onset > cfg["temporal"]["onset_grace_s"]:
                 # Deployed during the anomaly: compare against the anomalous period only,
                 # otherwise the incident itself looks like this deploy's effect.
-                pre_s = max(10, min(pre_s, int(since_onset) - 5))
+                pre_s = min(pre_s, int(since_onset) - 5)
+            pre_s = max(10, pre_s)
             for svc in dict.fromkeys([*services, ctx.incident.service]):
                 obs = _safe(ctx, "prometheus", lambda svc=svc, pre_s=pre_s: behavior_around(
                     ctx.backends.prom, svc, deployed_at, post_end, pre_s))

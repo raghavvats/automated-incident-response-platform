@@ -183,10 +183,19 @@ DB_SLOW = FaultStep(id="db_slow_inserts", fault="db_slow_inserts", params={"slee
 INVENTORY_DELAY = FaultStep(id="inventory_network_delay", fault="inventory_delay", params={"delay_ms": 1500})
 
 
-def _timeline(before: list, trigger, after: list, gap: float, settle: float) -> list:
+def _timeline(before: list, trigger, after: list, gap: float, settle: float, chase: float | None = None) -> list:
+    """Deploy `before` commits `gap` seconds apart, then the trigger, then `after` commits.
+
+    By default the `after` commits land `settle` seconds after the trigger (during the incident).
+    With `chase`, they land `chase` seconds after the trigger instead, before alerts fire, which
+    makes "blame the most recent deploy" pick the wrong commit.
+    """
     steps: list = []
     for s in before:
         steps += [s, WaitStep(gap)]
+    if chase is not None:
+        steps += [trigger, WaitStep(chase), *after, WaitStep(max(0.0, settle - chase))]
+        return steps
     steps += [trigger, WaitStep(settle)]
     for s in after:
         steps += [s]
@@ -196,32 +205,32 @@ def _timeline(before: list, trigger, after: list, gap: float, settle: float) -> 
 SCENARIOS: dict[str, dict] = {
     "payment_exception": {
         "description": "Application exception introduced by a code change in payments",
-        "build": lambda gap, settle: _timeline([GATEWAY_CACHE, PAYMENTS_LIMITS], PAYMENT_DISCOUNT,
-                                               [INVENTORY_CATALOG], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([GATEWAY_CACHE, PAYMENTS_LIMITS], PAYMENT_DISCOUNT,
+                                               [INVENTORY_CATALOG], gap, settle, chase),
     },
     "invalid_config": {
         "description": "Invalid configuration value committed to payments config",
-        "build": lambda gap, settle: _timeline([INVENTORY_CATALOG, ORDERS_LOGGING], CONFIG_FEE,
-                                               [GATEWAY_CACHE], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([INVENTORY_CATALOG, ORDERS_LOGGING], CONFIG_FEE,
+                                               [GATEWAY_CACHE], gap, settle, chase),
     },
     "malformed_response": {
         "description": "Inventory changes its response schema; orders fails to parse it",
-        "build": lambda gap, settle: _timeline([PAYMENTS_LIMITS, ORDERS_LOGGING], INVENTORY_RENAME,
-                                               [GATEWAY_CACHE], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([PAYMENTS_LIMITS, ORDERS_LOGGING], INVENTORY_RENAME,
+                                               [GATEWAY_CACHE], gap, settle, chase),
     },
     "latency_increase": {
         "description": "Code change adds sequential re-checks and sleeps to the order path",
-        "build": lambda gap, settle: _timeline([INVENTORY_CATALOG, GATEWAY_CACHE], ORDERS_RECHECK,
-                                               [PAYMENTS_LIMITS], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([INVENTORY_CATALOG, GATEWAY_CACHE], ORDERS_RECHECK,
+                                               [PAYMENTS_LIMITS], gap, settle, chase),
     },
     "db_slowdown": {
         "description": "Database-side slowdown on order inserts (no code change)",
-        "build": lambda gap, settle: _timeline([ORDERS_LOGGING, PAYMENTS_LIMITS], DB_SLOW,
-                                               [INVENTORY_CATALOG], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([ORDERS_LOGGING, PAYMENTS_LIMITS], DB_SLOW,
+                                               [INVENTORY_CATALOG], gap, settle, chase),
     },
     "downstream_timeout": {
         "description": "Inventory responds slowly (network degradation); orders times out (no code change)",
-        "build": lambda gap, settle: _timeline([GATEWAY_CACHE, INVENTORY_CATALOG], INVENTORY_DELAY,
-                                               [PAYMENTS_LIMITS], gap, settle),
+        "build": lambda gap, settle, chase=None: _timeline([GATEWAY_CACHE, INVENTORY_CATALOG], INVENTORY_DELAY,
+                                               [PAYMENTS_LIMITS], gap, settle, chase),
     },
 }

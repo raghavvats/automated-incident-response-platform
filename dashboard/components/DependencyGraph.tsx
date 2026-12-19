@@ -1,6 +1,6 @@
 "use client";
 
-import { Background, ReactFlow, type Edge, type Node } from "@xyflow/react";
+import { Background, Position, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useMemo } from "react";
 
@@ -43,6 +43,8 @@ export default function DependencyGraph({
       return {
         id: n,
         position: { x: d * 220, y: idx * 90 + (d === 0 ? 90 : 0) },
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
         data: {
           label: (
             <div>

@@ -176,7 +176,8 @@ def reset(clear_platform: bool = True) -> None:
 
 # --- scenario runner ---------------------------------------------------------------------
 
-def run(name: str, gap: float = 30, settle: float = 40, warmup: float = 60, do_reset: bool = True) -> Path:
+def run(name: str, gap: float = 30, settle: float = 40, warmup: float = 60, do_reset: bool = True,
+        chase: float | None = None) -> Path:
     if name not in SCENARIOS:
         raise SystemExit(f"unknown scenario {name}; choose from {', '.join(SCENARIOS)}")
     if do_reset:
@@ -185,8 +186,8 @@ def run(name: str, gap: float = 30, settle: float = 40, warmup: float = 60, do_r
     time.sleep(warmup)
     run_id = f"{name}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
     manifest = {"run_id": run_id, "scenario": name, "started_at": datetime.now(timezone.utc).isoformat(),
-                "steps": []}
-    for step in SCENARIOS[name]["build"](gap, settle):
+                "chase_s": chase, "steps": []}
+    for step in SCENARIOS[name]["build"](gap, settle, chase):
         if isinstance(step, WaitStep):
             time.sleep(step.seconds)
             continue
@@ -218,6 +219,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--settle", type=float, default=40)
     r.add_argument("--warmup", type=float, default=60)
     r.add_argument("--no-reset", action="store_true")
+    r.add_argument("--chase", type=float, default=None,
+                   help="deploy the post-trigger commit this many seconds after the trigger")
     sub.add_parser("reset")
     d = sub.add_parser("deploy")
     d.add_argument("services", nargs="+")
@@ -228,7 +231,7 @@ def main(argv: list[str] | None = None) -> None:
         for name, spec in SCENARIOS.items():
             print(f"{name:22s} {spec['description']}")
     elif args.cmd == "run":
-        run(args.scenario, args.gap, args.settle, args.warmup, not args.no_reset)
+        run(args.scenario, args.gap, args.settle, args.warmup, not args.no_reset, args.chase)
     elif args.cmd == "reset":
         reset()
     elif args.cmd == "deploy":
