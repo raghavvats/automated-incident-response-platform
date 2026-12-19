@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+
+# Node
+node_modules/
+.next/
+dashboard/next-env.d.ts
+
+# Runtime state (generated demo git repo, benchmark scratch data)
+var/
+
+# Env
+.env
+.env.local
+
+.DS_Store
