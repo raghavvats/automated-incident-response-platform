@@ -121,7 +121,7 @@ scored on five features, each in [0, 1] or *missing*:
 | stack_trace | 0.25 | Overlap of the commit's changes with project frames of the incident's exceptions: line (via `git blame` at the revision that was running) 1.0, function 0.8, file 0.4, service directory 0.2; decays for outer frames. |
 | service | 0.15 | Changed service vs failing service: same 1.0, 1 hop 0.6, 2 hops 0.3; shared code 0.5. |
 | diff | 0.20 | Changed lines contain quoted literals or identifiers from exception messages, the exception type, the failing endpoint, or failure-mode keywords (e.g. `sleep`, `retry` for latency). |
-| behavioral | 0.25 | Before/after comparison around the deploy (two-proportion z-score on 5xx ratio, p95 ratio). The window after a deploy ends at the next deploy; for deploys during an incident, the "before" window only covers the anomalous period. |
+| behavioral | 0.25 | Before/after comparison around the deploy (two-proportion z-score on 5xx ratio, p95 ratio). Windows are bounded by neighbouring deploys (the "after" window ends at the next deploy, the "before" window starts at the previous one), and for deploys during an incident the "before" window only covers the anomalous period. |
 
 `score = weighted mean over present features × (1 − 0.3 × (1 − coverage))`, where coverage is
 the share of weight with evidence. Missing features are listed explicitly instead of being

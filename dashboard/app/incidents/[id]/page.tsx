@@ -6,6 +6,8 @@ import Markdown from "@/components/Markdown";
 import Sparkline from "@/components/Sparkline";
 import SuspectCommits from "@/components/SuspectCommits";
 import {
+  fmtMs,
+  fmtPct,
   fmtTime,
   type Incident,
   type Investigation,
@@ -75,7 +77,13 @@ function Overview({ incident, inv, brief }: { incident: Incident; inv: Investiga
             {impact.map((m) => (
               <tr key={m.name}>
                 <td title={m.method}>{m.name}</td>
-                <td>{Array.isArray(m.value) ? m.value.join(", ") : String(m.value)} {m.unit}</td>
+                <td>
+                  {Array.isArray(m.value)
+                    ? m.value.join(", ")
+                    : m.unit === "ratio"
+                      ? fmtPct(m.value)
+                      : `${m.value ?? "n/a"} ${m.unit ?? ""}`}
+                </td>
                 <td><span className={`badge ${m.kind === "measured" ? "ok" : "warning"}`}>{m.kind}</span></td>
               </tr>
             ))}
@@ -307,13 +315,17 @@ function Actions({ incident, reload }: { incident: Incident; reload: () => void 
 export default function IncidentPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const [tab, setTab] = useState(TABS[0]);
-  const { data: incident, reload } = usePoll<Incident>(`/incidents/${id}`, 5000);
+  const { data: incident, error, reload } = usePoll<Incident>(`/incidents/${id}`, 5000);
   const { data: inv } = usePoll<Investigation>(`/incidents/${id}/investigation`, 4000);
   const { data: reports } = usePoll<Report[]>(`/incidents/${id}/reports`, 8000);
-  if (!incident) return <div className="muted">Loading...</div>;
+  if (!incident && error === "404")
+    return <div className="muted">Incident {id} not found (it may have been cleared by a demo reset). <a href="/">Back to incidents</a></div>;
+  if (!incident) return <div className="muted">{error ? `Platform API error: ${error}` : "Loading..."}</div>;
   const brief = reports?.find((r) => r.kind === "brief");
   const postmortem = reports?.find((r) => r.kind === "postmortem");
   const ranking = inv?.result?.ranking;
+  const fmtMetric = (v: number | null | undefined) =>
+    incident.triggering_metric.startsWith("error") ? fmtPct(v) : fmtMs(v);
   return (
     <div className="grid">
       <div className="panel">
@@ -324,8 +336,8 @@ export default function IncidentPage({ params }: { params: Promise<{ id: string 
           <span className="muted">{incident.title}</span>
         </div>
         <div className="small muted" style={{ marginTop: 4 }}>
-          failing service <b>{incident.service}</b> · {incident.triggering_metric} {incident.current_value?.toPrecision(3)} (baseline{" "}
-          {incident.baseline_value?.toPrecision(3) ?? "n/a"}) · affected {incident.affected_services.join(", ")} · started{" "}
+          failing service <b>{incident.service}</b> · {incident.triggering_metric} {fmtMetric(incident.current_value)} (baseline{" "}
+          {fmtMetric(incident.baseline_value)}) · affected {incident.affected_services.join(", ")} · started{" "}
           {new Date(incident.started_at).toLocaleString()}
         </div>
       </div>

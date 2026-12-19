@@ -65,7 +65,7 @@ export default function SuspectCommits({
                   </td>
                   <td className="small muted">
                     {f.explanation}{" "}
-                    {f.evidence.map((e) => (
+                    {Array.from(new Set(f.evidence)).map((e) => (
                       <span key={e} className="ev">
                         [{e}]{" "}
                       </span>

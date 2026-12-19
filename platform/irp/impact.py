@@ -146,9 +146,13 @@ def estimate_impact(ctx: ToolContext, edge: str = "gateway") -> ImpactOut:
                                     method="linear extrapolation of the observed failure rate"))
 
     m = {x.name: x for x in metrics}
+
+    def pct(v):
+        return f"{v:.1%}" if isinstance(v, (int, float)) else "n/a"
+
     summary = (
         f"{m['failed_requests'].value} {label} requests, {m['unique_users_affected'].value} users affected, "
-        f"edge error rate {m['edge_error_rate'].value} vs baseline {m['edge_error_rate_baseline'].value}, "
+        f"edge error rate {pct(m['edge_error_rate'].value)} vs baseline {pct(m['edge_error_rate_baseline'].value)}, "
         f"~{round(duration_s)}s so far"
     )
     eid = ctx.add_evidence("impact", "loki+prometheus", summary, {"metrics": [x.model_dump() for x in metrics]})

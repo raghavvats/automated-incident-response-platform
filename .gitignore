@@ -10,6 +10,7 @@ __pycache__/
 node_modules/
 .next/
 dashboard/next-env.d.ts
+*.tsbuildinfo
 
 # Runtime state (generated demo git repo, benchmark scratch data)
 var/

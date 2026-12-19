@@ -62,7 +62,9 @@ input, textarea { background: var(--panel-2); color: var(--text); border: 1px so
 
 .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
 .tabs button.active { border-color: var(--accent); color: var(--accent); }
-.markdown table { margin: 8px 0; }
+.markdown table { margin: 8px 0; display: block; overflow-x: auto; }
+.markdown td { overflow-wrap: anywhere; }
+.markdown { min-width: 0; overflow-wrap: anywhere; }
 .markdown h1 { font-size: 18px; }
 .markdown h2 { font-size: 15px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
 .markdown h3 { font-size: 14px; }

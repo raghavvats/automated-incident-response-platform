@@ -379,7 +379,10 @@ def get_recent_deployments(ctx: ToolContext, inp: DeploymentsIn) -> DeploymentsO
     if not deps:
         ctx.note_gap(f"no deployments in the {inp.lookback_minutes:.0f} min before onset")
     summary = f"{len(deps)} deployment(s): " + ", ".join(
-        f"{d.service}@{d.sha[:8]} ({d.seconds_before_onset:+.0f}s before onset)" for d in deps[:6]
+        f"{d.service}@{d.sha[:8]} ("
+        + (f"{d.seconds_before_onset:.0f}s before onset" if d.seconds_before_onset >= 0
+           else f"{-d.seconds_before_onset:.0f}s after onset") + ")"
+        for d in deps[:6]
     )
     eid = ctx.add_evidence("deployments", "deploy-log", summary,
                            {"deployments": [d.model_dump(mode="json") for d in deps]})

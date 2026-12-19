@@ -55,7 +55,7 @@ python3.12 -m scenarios list
 python3.12 -m scenarios run payment_exception
 ```
 
-A run resets the environment, warms up for 60s, deploys two unrelated commits 30s apart,
+A run resets the environment, warms up for 60s (`--warmup`), deploys two unrelated commits 30s apart,
 deploys the faulty change (or injects the infrastructure fault), and deploys one more
 unrelated commit after the incident starts. Prometheus fires within ~30–40s, and the platform
 starts its investigation `INVESTIGATION_DELAY_S` (default 25s) after the alert so that
@@ -77,7 +77,8 @@ evidence has time to accumulate. Results appear on the dashboard.
 | `downstream_timeout` | Inventory network delay; orders times out | no |
 
 Every scenario also deploys realistic unrelated commits (distractors) before and after the
-fault, authored by fictitious developers, so "most recent deploy" is not always the answer.
+fault, authored by fictitious developers (in `payment_exception` one touches the same file as the
+faulty change). `--chase N` moves the post-fault distractor to N seconds after the fault.
 
 ## Configuration
 
@@ -119,8 +120,15 @@ in `platform/irp/topology.yaml`.
 ## Benchmark
 
 ```bash
-platform/.venv/bin/python -m benchmark.run --repeats 1   # or: make benchmark
+platform/.venv/bin/python -m benchmark.run --repeats 1              # standard variant (or: make benchmark)
+platform/.venv/bin/python -m benchmark.run --repeats 1 --chase 12   # harder "chase" variant
 ```
+
+Two variants exist. In **standard**, unrelated deploys happen 30s apart before the fault and
+one more lands ~40s after it, so the faulty change is also the most recent deploy before the
+incident. In **chase**, the unrelated post-fault deploy lands 12s after the fault, before
+alerts fire, so it is the most recent deploy when the incident opens. That is the situation
+where "blame the latest deploy" goes wrong.
 
 The harness replays every scenario, waits for the platform's investigation, and scores it
 against `benchmark/labels.yaml`. The labels are read only by the harness after the
@@ -133,11 +141,28 @@ attribution rate (non-code scenarios), runbook top-1 and hit@k, top-hypothesis c
 accuracy, investigation duration, alert-to-brief time, and LLM token usage/cost. All are
 compared against a "blame the most recent deployment before onset" baseline.
 
-Results are written to `benchmark/results/` (`latest.md` plus timestamped JSON/Markdown). See
-[benchmark/results/latest.md](benchmark/results/latest.md) for the most recent recorded run and
-its exact configuration. The numbers come from a small number of runs on six synthetic
+Results are written to `benchmark/results/` as timestamped JSON and Markdown, plus
+`latest-<variant>.md`. See [latest-standard.md](benchmark/results/latest-standard.md) and
+[latest-chase12s.md](benchmark/results/latest-chase12s.md) for the most recent recorded runs
+and their exact configuration. The numbers come from a small number of runs on six synthetic
 scenarios and should be read as a functional check of the pipeline, not as evidence of
 real-world accuracy.
+
+Most recent recorded runs (one repeat per scenario, scripted agent, hashing embedder, no LLM):
+
+| Metric | standard: engine | standard: baseline | chase 12s: engine | chase 12s: baseline |
+|---|---|---|---|---|
+| Top-1 culprit (4 code-caused runs) | 1.00 | 1.00 | 1.00 | 0.00 |
+| MRR (code-caused) | 1.00 | 1.00 | 1.00 | 0.50 |
+| False attribution (2 non-code runs) | 0.00 | 1.00 | 0.00 | 1.00 |
+| Runbook hit@4 (6 runs) | 0.83 | n/a | 0.83 | n/a |
+
+In the standard variant the faulty change is also the most recent deploy, so the naive
+baseline matches the engine on code-caused incidents. It differs on non-code incidents,
+where the baseline always blames a deploy. The chase variant is where recency alone fails.
+The runbook miss in both runs is `latency_increase`, where the local hashing embedder did not
+rank `latency-regression` in the top 4. With six runs per variant, each metric moves in steps
+of 0.17–0.5, so treat these as smoke-test results.
 
 ## Development
 

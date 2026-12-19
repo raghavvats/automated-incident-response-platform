@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from irp.models import Incident, Recommendation, Report
+from irp.reporting.brief import _fmt_val
 
 CONTRIBUTING = {
     "code_change": [
@@ -134,7 +135,7 @@ def render_postmortem(p: dict) -> str:
         L.append(f"\nResponsible commit: `{rc['commit']}`")
     L += ["", "## Impact", "", "| Metric | Value | Kind |", "|---|---|---|"]
     for m in p["impact"]:
-        L.append(f"| {m['name']} | {m['value']} {m['unit']} | {m['kind']} |")
+        L.append(f"| {m['name']} | {_fmt_val(m['value'], m['unit'])} | {m['kind']} |")
     L += ["", "## Timeline (UTC)", ""]
     L += [f"- `{(t['ts'] or '')[11:19]}` {t['text']}" for t in p["timeline"]]
     L += ["", "## Contributing factors", ""] + [f"- {c}" for c in p["contributing_factors"]]

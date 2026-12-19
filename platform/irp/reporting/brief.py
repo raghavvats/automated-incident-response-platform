@@ -28,6 +28,12 @@ def _fmt_val(v, unit: str = "") -> str:
     return f"{v} {unit}".strip()
 
 
+def _fmt_metric(metric: str, v) -> str:
+    if not isinstance(v, (int, float)):
+        return "n/a"
+    return f"{v:.1%}" if metric.startswith("error") else f"{v * 1000:.0f}ms"
+
+
 def build_timeline(ctx: ToolContext) -> list[dict]:
     items = []
     deps = ctx.results.get("get_recent_deployments")
@@ -41,7 +47,8 @@ def build_timeline(ctx: ToolContext) -> list[dict]:
                   "evidence_ids": [onset["evidence_id"]] if onset.get("evidence_id") else []})
     for a in ctx.incident.alerts:
         items.append({"ts": a.starts_at.isoformat(), "kind": "alert",
-                      "text": f"{a.alertname} fired on {a.service} ({a.metric}={a.value})", "evidence_ids": []})
+                      "text": f"{a.alertname} fired on {a.service} ({a.metric} {_fmt_metric(a.metric, a.value)})",
+                      "evidence_ids": []})
     items.append({"ts": ctx.now.isoformat(), "kind": "investigation", "text": "Automated investigation started",
                   "evidence_ids": []})
     items.sort(key=lambda i: i["ts"])
@@ -56,7 +63,15 @@ def commit_explanation(commit) -> str:
 def build_remediation(ctx: ToolContext, hypotheses: list[dict], runbooks: list[dict]) -> list[dict]:
     recs = []
     top = hypotheses[0] if hypotheses else None
-    rollback_refs = [r["citation"] for r in runbooks if "rollback" in r["content"].lower()][:2]
+    # Only the best-matching runbook (or a dedicated rollback runbook) backs actions;
+    # weaker matches are listed as references.
+    top_runbook = runbooks[0]["runbook_id"] if runbooks else None
+    rollback_refs = sorted(
+        (r for r in runbooks if "rollback" in r["content"].lower()
+         and (r["runbook_id"] == top_runbook or "rollback" in r["runbook_id"])),
+        key=lambda r: "rollback" not in r["runbook_id"],
+    )
+    rollback_refs = [r["citation"] for r in rollback_refs][:2]
     if top and top.get("commit"):
         rank = ctx.results["rank_suspect_commits"].result
         commit = next(c for c in rank.ranked if c.sha == top["commit"])
@@ -68,7 +83,7 @@ def build_remediation(ctx: ToolContext, hypotheses: list[dict], runbooks: list[d
             "evidence_ids": top["evidence_ids"][:4],
         })
     for r in runbooks:
-        if r["section"].lower().startswith(("remediation", "mitigation")):
+        if r["runbook_id"] == top_runbook and r["section"].lower().startswith(("remediation", "mitigation")):
             body = [ln.strip("-* ").strip() for ln in r["content"].split("\n\n", 1)[-1].splitlines()
                     if ln.strip().startswith(("-", "*", "1", "2", "3"))]
             if body:
@@ -120,7 +135,8 @@ def build_brief(ctx: ToolContext) -> dict:
     impact_summary = impact.summary if impact else "impact not estimated"
     default_summary = (
         f"{inc.severity.upper()} incident on {inc.service}: {inc.triggering_metric} is "
-        f"{_fmt_val(inc.current_value)} (baseline {_fmt_val(inc.baseline_value)}). "
+        f"{_fmt_metric(inc.triggering_metric, inc.current_value)} "
+        f"(baseline {_fmt_metric(inc.triggering_metric, inc.baseline_value)}). "
         + (f"Leading hypothesis ({top['support']} support): {top['statement']}. " if top else "")
         + f"Impact so far: {impact_summary}. "
         + (f"Suggested next step (requires human approval): {remediation[0]['action']}." if remediation else "")
