@@ -1,0 +1,114 @@
+"""Rule-based root-cause hypotheses derived from gathered evidence.
+
+Hypotheses carry a qualitative support level (strong / moderate / weak), never a probability.
+"""
+
+from __future__ import annotations
+
+import re
+
+from irp.agent.context import ToolContext
+
+SUPPORT_ORDER = {"strong": 0, "moderate": 1, "weak": 2}
+CONFIG_SUFFIXES = (".yaml", ".yml", ".json", ".toml", ".env", ".ini", ".cfg")
+TIMEOUT_RE = re.compile(r"(\w+) timed out")
+
+
+def build_hypotheses(ctx: ToolContext) -> list[dict]:
+    hyps: list[dict] = []
+    rank = ctx.results.get("rank_suspect_commits")
+    verdict = rank.result.verdict if rank else None
+    code_suspected = verdict == "code_change_suspected"
+
+    if rank and rank.result.ranked:
+        top = rank.result.ranked[0]
+        feats = {f.name: f for f in top.features}
+        ev = list(rank.evidence_ids) + [e for f in top.features for e in f.evidence]
+        config_files = [p for p in _files(ctx, top.sha) if p.endswith(CONFIG_SUFFIXES)]
+        if code_suspected:
+            category = "configuration_change" if config_files else "code_change"
+            what = "configuration change" if config_files else "code change"
+            reasons = [f"{n}: {feats[n].explanation}" for n in ("behavioral", "stack_trace", "diff")
+                       if feats[n].value]
+            hyps.append({
+                "statement": f"{what.capitalize()} {top.short_sha} '{top.title}' "
+                             f"(deployed to {', '.join(top.services)}) introduced the failure",
+                "category": category,
+                "support": "strong" if top.score >= 0.65 else "moderate",
+                "reasoning": "; ".join(reasons),
+                "evidence_ids": list(dict.fromkeys(ev)),
+                "commit": top.sha,
+            })
+            if len(rank.result.ranked) > 1:
+                second = rank.result.ranked[1]
+                if second.score >= 0.5 and top.score - second.score < 0.1:
+                    hyps.append({
+                        "statement": f"Commit {second.short_sha} '{second.title}' is a close alternative suspect",
+                        "category": "code_change", "support": "weak",
+                        "reasoning": f"score {second.score:.2f} vs {top.score:.2f}",
+                        "evidence_ids": list(rank.evidence_ids), "commit": second.sha,
+                    })
+        else:
+            hyps.append({
+                "statement": "A recent deployment is unlikely to be the cause",
+                "category": "no_code_change",
+                "support": "moderate",
+                "reasoning": rank.result.verdict_reason,
+                "evidence_ids": list(rank.evidence_ids),
+            })
+
+    # trace / log driven, non-code hypotheses
+    for key, out in ctx.results.items():
+        if not key.startswith("traces:"):
+            continue
+        for finding in out.findings:
+            if finding.startswith("database span"):
+                hyps.append({
+                    "statement": f"Database slowdown: database operations called by {out.service} are slow",
+                    "category": "database",
+                    "support": "moderate" if code_suspected else "strong",
+                    "reasoning": finding,
+                    "evidence_ids": list(out.evidence_ids),
+                })
+    downstream: dict[str, list[str]] = {}
+    for key, out in ctx.results.items():
+        if not key.startswith("logs:"):
+            continue
+        for exc in out.exceptions:
+            m = TIMEOUT_RE.search(exc.signature.message)
+            if m:
+                downstream.setdefault(m.group(1), []).append(exc.evidence_id)
+    for svc, ev in downstream.items():
+        hyps.append({
+            "statement": f"Downstream dependency '{svc}' is timing out, failing callers",
+            "category": "downstream_dependency",
+            "support": "moderate" if code_suspected else "strong",
+            "reasoning": f"timeout exceptions calling {svc}",
+            "evidence_ids": ev,
+        })
+
+    if not hyps or all(h["category"] == "no_code_change" for h in hyps):
+        hyps.append({
+            "statement": "Root cause undetermined from available telemetry",
+            "category": "unknown", "support": "weak",
+            "reasoning": "no strong code, dependency or database signal; see missing information",
+            "evidence_ids": [],
+        })
+    # de-duplicate by statement, order by support
+    seen, out = set(), []
+    for h in sorted(hyps, key=lambda h: SUPPORT_ORDER[h["support"]]):
+        if h["statement"] not in seen:
+            seen.add(h["statement"])
+            out.append(h)
+    for i, h in enumerate(out):
+        h["rank"] = i + 1
+        h.setdefault("source", "rules")
+    return out
+
+
+def _files(ctx: ToolContext, sha: str) -> list[str]:
+    git = ctx.backends.git
+    try:
+        return git.commit(sha).files if git else []
+    except RuntimeError:
+        return []

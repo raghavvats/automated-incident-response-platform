@@ -1,0 +1,8 @@
+# Static fallback service topology (caller -> callee). The investigation agent prefers
+# dependencies derived from live trace data and falls back to this file.
+edges:
+  - [gateway, orders]
+  - [gateway, inventory]
+  - [orders, inventory]
+  - [orders, payments]
+  - [orders, postgres]
