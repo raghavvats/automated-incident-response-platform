@@ -25,7 +25,7 @@ from irp.analysis import (
 )
 from irp.models import Deployment
 from irp.ranking.baseline import most_recent_deployment
-from irp.ranking.engine import rank_commits, service_of_path
+from irp.ranking.engine import is_project_frame, rank_commits, service_of_path
 from irp.ranking.types import CandidateCommit, ExceptionSignature, FileChangeIn, IncidentContext, RankingResult
 from irp.telemetry.clients import TelemetryUnavailable
 from irp.topology import Topology
@@ -202,8 +202,8 @@ def search_logs(ctx: ToolContext, inp: LogsIn) -> LogsOut:
     logql = selector + (f' |= "{inp.contains}"' if inp.contains else "")
     start = ctx.onset()["onset"] - timedelta(minutes=inp.lookback_minutes)
     entries = _safe(ctx, "logs", lambda: loki.query_logs(logql, start, ctx.now, limit=inp.limit), [])
-    s = ctx.backends.settings
-    groups = group_exceptions(entries, s.stack_path_prefix, s.repo_path_prefix)
+    t = ctx.backends.target
+    groups = group_exceptions(entries, t.stack_path_prefix, t.repo_path_prefix)
     excs = []
     for sig, meta in groups[:8]:
         eid = ctx.add_evidence(
@@ -256,7 +256,7 @@ def trace_findings(stats: list[dict], service: str) -> list[str]:
             findings.append(
                 f"{op['service']} '{op['operation']}' failing in {op['errors']}/{op['count']} spans"
             )
-    db_ops = [op for op in stats if op["operation"].startswith("db.")]
+    db_ops = [op for op in stats if op.get("db") or op["operation"].startswith("db.")]
     for op in db_ops:
         if op["p95_ms"] > 300:
             findings.append(f"database span {op['operation']} p95 {op['p95_ms']:.0f}ms (slow query/storage)")
@@ -410,18 +410,34 @@ class HistoryOut(ToolOutput):
     commits: list[CommitOut]
 
 
-@tool("get_commit_history", "Recent Git commits, optionally limited to one service's directory.", HistoryIn)
+@tool("get_commit_history",
+      "Recent Git commits plus commits deployed in the window, optionally limited to one service's directory.",
+      HistoryIn)
 def get_commit_history(ctx: ToolContext, inp: HistoryIn) -> HistoryOut:
     git = ctx.backends.git
     if git is None or not git.available():
         ctx.note_gap("git repository unavailable")
         return HistoryOut(commits=[], summary="git unavailable")
     since = ctx.onset()["onset"] - timedelta(minutes=inp.lookback_minutes)
-    paths = [f"services/{inp.service}/"] if inp.service else None
+    sdir = ctx.backends.target.service_dir
+    paths = [f"{sdir}/{inp.service}/"] if inp.service else None
     commits = git.commits(since=since, paths=paths, limit=inp.limit)
+    # a deploy can ship commits authored long before the lookback window
+    seen = {c.sha for c in commits}
+    for d in _deployments(ctx, inp.lookback_minutes):
+        if any(s.startswith(d.sha) or d.sha.startswith(s) for s in seen):
+            continue
+        try:
+            c = git.commit(d.sha)
+        except Exception:  # noqa: BLE001 - unknown sha in this repo
+            continue
+        if paths and not any(f.startswith(paths[0]) for f in c.files):
+            continue
+        seen.add(c.sha)
+        commits.append(c)
     out = [
         CommitOut(sha=c.sha, title=c.title, author=c.author, authored_at=c.authored_at, files=c.files,
-                  services=sorted({s for s in (service_of_path(f) for f in c.files) if s}))
+                  services=sorted({s for s in (service_of_path(f, sdir) for f in c.files) if s}))
         for c in commits
     ]
     summary = f"{len(out)} commit(s) since {since:%H:%M:%S}Z" + (f" touching {inp.service}" if inp.service else "")
@@ -484,7 +500,8 @@ def incident_exceptions(ctx: ToolContext) -> list[ExceptionSignature]:
             REGISTRY["search_logs"].fn(ctx, LogsIn(service=svc))
         if key in ctx.results:
             sigs += [e.signature for e in ctx.results[key].exceptions]
-    roots = [s for s in sigs if s.exc_type != "DownstreamError"]
+    wrappers = set(ctx.backends.target.wrapper_exceptions)
+    roots = [s for s in sigs if s.exc_type not in wrappers]
     # wrapper errors only describe propagation when a root exception is visible
     chosen = roots or sigs
     attach_blame(ctx, chosen)
@@ -509,16 +526,13 @@ def attach_blame(ctx: ToolContext, sigs: list[ExceptionSignature]) -> None:
     if git is None:
         return
     for sig in sigs:
-        revs: dict[str, str | None] = {}
+        # the traceback kept is the newest one, so blame the code that service was running then
+        rev = running_revision(ctx, sig.service, sig.last_seen or sig.first_seen)
+        if not rev:
+            continue
         for frame in sig.frames:
-            svc = service_of_path(frame.file)
-            if svc is None:
-                continue
-            if svc not in revs:
-                # the traceback kept is the newest one, so blame the code running at that time
-                revs[svc] = running_revision(ctx, svc, sig.last_seen or sig.first_seen)
-            if revs[svc]:
-                frame.blamed_sha = git.blame_line(revs[svc], frame.file, frame.line)
+            if is_project_frame(frame.file):
+                frame.blamed_sha = git.blame_line(rev, frame.file, frame.line)
 
 
 def build_candidates(ctx: ToolContext, lookback_s: float) -> list[CandidateCommit]:
@@ -652,7 +666,8 @@ def retrieve_runbooks(ctx: ToolContext, inp: RunbooksIn) -> RunbooksOut:
 # --- estimate_user_impact ---------------------------------------------------------------
 
 class ImpactIn(BaseModel):
-    edge_service: str = Field("gateway", description="User-facing service used to count impact")
+    edge_service: str | None = Field(None, description="User-facing service used to count impact "
+                                                       "(defaults to the target's edge service)")
 
 
 @tool("estimate_user_impact",
@@ -661,7 +676,8 @@ class ImpactIn(BaseModel):
 def estimate_user_impact(ctx: ToolContext, inp: ImpactIn):
     from irp.impact import ImpactOut, estimate_impact
 
-    out: ImpactOut = estimate_impact(ctx, inp.edge_service)
+    edge = inp.edge_service or ctx.backends.target.edge_service or ctx.incident.service
+    out: ImpactOut = estimate_impact(ctx, edge)
     return out
 
 
@@ -698,8 +714,7 @@ class SlackOut(ToolOutput):
 
 
 @tool("publish_slack_notification",
-      "Publish the latest incident brief to the configured Slack channel (or store a local preview "
-      "when Slack is not configured).", SlackIn)
+      "Publish the latest incident brief to the configured Slack channel.", SlackIn)
 def publish_slack_notification(ctx: ToolContext, inp: SlackIn) -> SlackOut:
     from irp.reporting.slack import publish_latest_brief
 

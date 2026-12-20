@@ -13,12 +13,13 @@ services: ["*"]
 ## Procedure
 
 1. Identify the last known-good commit for the service (the deployment before the suspect).
-2. Create a revert commit: `git revert <suspect-sha>` (keeps history auditable).
-3. Deploy the affected service only: `python -m scenarios deploy <service>` in the demo environment.
+2. Create a revert commit: `git revert <suspect-sha>` (keeps history auditable), or redeploy the
+   previous known-good revision with the team's deploy tooling.
+3. Deploy the affected service only.
 4. Watch error ratio and p95 latency for the service and its callers for at least five minutes.
 
 ## Verification
 
-- `app_build_info` shows the new version for the service.
+- The service reports the rolled-back version.
 - Alerts resolve and the incident moves to `resolved`; then confirm the root cause so the
   postmortem records it.

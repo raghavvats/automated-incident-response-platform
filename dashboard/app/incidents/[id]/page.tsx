@@ -319,7 +319,7 @@ export default function IncidentPage({ params }: { params: Promise<{ id: string 
   const { data: inv } = usePoll<Investigation>(`/incidents/${id}/investigation`, 4000);
   const { data: reports } = usePoll<Report[]>(`/incidents/${id}/reports`, 8000);
   if (!incident && error === "404")
-    return <div className="muted">Incident {id} not found (it may have been cleared by a demo reset). <a href="/">Back to incidents</a></div>;
+    return <div className="muted">Incident {id} not found. <a href="/">Back to incidents</a></div>;
   if (!incident) return <div className="muted">{error ? `Platform API error: ${error}` : "Loading..."}</div>;
   const brief = reports?.find((r) => r.kind === "brief");
   const postmortem = reports?.find((r) => r.kind === "postmortem");
@@ -362,15 +362,11 @@ export default function IncidentPage({ params }: { params: Promise<{ id: string 
           {brief ? (
             <>
               <div className="small muted">
-                Delivery: {brief.delivery?.mode ?? "none"} · <a href={`/api/platform/reports/${brief.id}.md`}>raw markdown</a>
+                Slack: {brief.delivery?.mode === "slack" ? `posted to ${brief.delivery.channel}`
+                  : brief.delivery?.mode === "slack_failed" ? `delivery failed (${brief.delivery.error})` : "not sent"}{" "}
+                · <a href={`/api/platform/reports/${brief.id}.md`}>raw markdown</a>
               </div>
               <Markdown text={brief.markdown} />
-              {brief.delivery?.mode === "preview" && (
-                <>
-                  <h3>Slack preview payload</h3>
-                  <pre>{JSON.stringify(brief.delivery.payload, null, 2)}</pre>
-                </>
-              )}
             </>
           ) : <div className="muted">Brief not generated yet.</div>}
         </div>

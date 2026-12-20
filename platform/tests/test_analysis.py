@@ -33,6 +33,58 @@ def test_group_exceptions_counts_and_normalizes():
     assert meta["endpoints"] == ["/charges"]
 
 
+GO_ERR = """error: reserve stock for "sku-42": insufficient quantity
+
+example.com/shop/services/inventory.(*store).reserve()
+\t/src/services/inventory/store.go:88
+example.com/shop/services/inventory.(*server).handleReserve.func1()
+\t/src/services/inventory/handlers.go:41
+example.com/shop/libs/platform/httpserver.(*Router).Handle.func1()
+\t/src/libs/platform/httpserver/router.go:68
+net/http.HandlerFunc.ServeHTTP()
+\t/usr/local/go/src/net/http/server.go:2220
+"""
+
+GO_PANIC = """panic: runtime error: invalid memory address or nil pointer dereference
+
+goroutine 87 [running]:
+runtime/debug.Stack()
+\t/usr/local/go/src/runtime/debug/stack.go:26 +0x5e
+example.com/shop/libs/platform/httpserver.(*Router).Handle.func1.1()
+\t/src/libs/platform/httpserver/router.go:61 +0x8b
+panic({0x8a2f40?, 0xd1e5c0?})
+\t/usr/local/go/src/runtime/panic.go:785 +0x132
+main.computeCharge({0x64, 0x0})
+\t/src/services/payments/charge.go:15 +0x1d
+main.(*server).handleCharge(0xc0001a2000, {0x9b1f28, 0xc0002b4000})
+\t/src/services/payments/handlers.go:40 +0x125
+created by net/http.(*Server).Serve in goroutine 1
+\t/usr/local/go/src/net/http/server.go:3360 +0x485
+"""
+
+
+def test_parse_go_errtrace_outermost_first_with_bare_names():
+    frames = parse_frames(GO_ERR, "/src/", "")
+    assert [f.function for f in frames] == ["ServeHTTP", "Handle", "handleReserve", "reserve"]
+    assert frames[-1].file == "services/inventory/store.go" and frames[-1].line == 88
+    assert frames[1].file == "libs/platform/httpserver/router.go"
+    assert frames[0].file.startswith("/usr/local/go/")
+
+
+def test_parse_go_panic_drops_recovery_frames():
+    frames = parse_frames(GO_PANIC, "/src/", "")
+    assert [f.function for f in frames] == ["Serve", "handleCharge", "computeCharge"]
+    assert frames[-1].file == "services/payments/charge.go" and frames[-1].line == 15
+
+
+def test_group_exceptions_takes_go_message_from_first_line():
+    entries = [{"service": "payments", "exception": "runtime.errorString", "stacktrace": GO_PANIC,
+                "_ts_ns": i} for i in range(3)]
+    sig, meta = group_exceptions(entries, "/src/", "")[0]
+    assert sig.message == "runtime error: invalid memory address or nil pointer dereference"
+    assert meta["stacktrace_excerpt"].startswith("panic:")
+
+
 def test_detect_onset_finds_step_change():
     fault = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
     prom = FakeProm()

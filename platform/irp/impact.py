@@ -33,7 +33,7 @@ class ImpactOut(BaseModel):
         return next((m for m in self.metrics if m.name == name), None)
 
 
-def estimate_impact(ctx: ToolContext, edge: str = "gateway") -> ImpactOut:
+def estimate_impact(ctx: ToolContext, edge: str) -> ImpactOut:
     onset_info = ctx.onset()
     start = onset_info["onset"]
     resolved = ctx.incident.resolved_at
@@ -42,8 +42,11 @@ def estimate_impact(ctx: ToolContext, edge: str = "gateway") -> ImpactOut:
     loki, prom = ctx.backends.loki, ctx.backends.prom
     latency = ctx.incident.failure_mode == "latency"
     bad = f"status >= 500 or duration_ms > {SLOW_THRESHOLD_MS}" if latency else "status >= 500"
-    sel = f'{{service="{edge}"}} | json | {bad}'
-    sel_all = f'{{service="{edge}"}} | json | status > 0'
+    # __error__="" drops lines whose status is not a number (non-request log lines)
+    sel = f'{{service="{edge}"}} | json | {bad} | __error__=""'
+    sel_all = f'{{service="{edge}"}} | json | status > 0 | __error__=""'
+    users_sel = f'{sel} | user_id != ""'
+    users_all_sel = f'{sel_all} | user_id != ""'
     metrics: list[ImpactMetric] = []
 
     def loki_scalar(q: str):
@@ -81,12 +84,12 @@ def estimate_impact(ctx: ToolContext, edge: str = "gateway") -> ImpactOut:
         metrics.append(ImpactMetric(name="total_requests", value=int(total), unit="requests", kind="measured",
                                     method=f"count of {edge} request logs since onset"))
 
-    users = loki_scalar(f"count(sum by (user_id) (count_over_time({sel} [{w}s])))")
-    active = loki_scalar(f"count(sum by (user_id) (count_over_time({sel_all} [{w}s])))")
+    users = loki_scalar(f"count(sum by (user_id) (count_over_time({users_sel} [{w}s])))")
+    active = loki_scalar(f"count(sum by (user_id) (count_over_time({users_all_sel} [{w}s])))")
     metrics.append(ImpactMetric(
         name="unique_users_affected", value=int(users) if users is not None else None, unit="users",
         kind="measured" if users is not None else "unavailable",
-        method=f"distinct synthetic user_id values on {label} {edge} requests"))
+        method=f"distinct user_id values on {label} {edge} requests"))
     if active is not None:
         metrics.append(ImpactMetric(name="active_users", value=int(active), unit="users", kind="measured",
                                     method=f"distinct user_id values on all {edge} requests in the window"))
@@ -129,7 +132,7 @@ def estimate_impact(ctx: ToolContext, edge: str = "gateway") -> ImpactOut:
         + f"; onset is estimated ({onset_info['method']})"))
 
     propagated = []
-    for s in sorted(set(ctx.backends.static_topology.services) - {"postgres"}):
+    for s in ctx.backends.target.services:
         e = prom_scalar(ERR_RATIO.format(svc=s, w=f"{min(w, 120)}s"))
         p = prom_scalar(P95.format(svc=s, w=f"{min(w, 120)}s"))
         if (e is not None and e > 0.05) or (p is not None and p > 0.75):

@@ -12,8 +12,9 @@ node_modules/
 dashboard/next-env.d.ts
 *.tsbuildinfo
 
-# Runtime state (generated demo git repo, benchmark scratch data)
-var/
+# Placeholder mount when TARGET_REPO_DIR is unset
+.no-target-repo/
+irp.db
 
 # Env
 .env

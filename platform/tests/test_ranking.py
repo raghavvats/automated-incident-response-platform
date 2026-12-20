@@ -22,7 +22,7 @@ from irp.ranking.types import (
 )
 from irp.topology import Topology
 
-CFG = load_config()
+CFG = load_config(overrides={"source": {"service_dir": "services", "shared_prefixes": ["libs/"]}})
 ONSET = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
 EDGES = [("gateway", "orders"), ("orders", "payments"), ("orders", "inventory")]
 TOPO = Topology(edges=EDGES)
@@ -121,8 +121,18 @@ def test_stack_trace_missing_when_no_exceptions():
 def test_service_relevance_uses_topology_distance():
     assert service_feature(CULPRIT, ctx(), CFG, TOPO).value == 1.0
     assert service_feature(OTHER_SERVICE_DISTRACTOR, ctx(), CFG, TOPO).value == CFG["service"]["hop_scores"][2]
-    shared = commit("s", 10, ["services/common/telemetry.py"])
+    shared = commit("s", 10, ["libs/platform/telemetry/tracing.go"])
     assert service_feature(shared, ctx(), CFG, TOPO).value == CFG["service"]["shared_score"]
+
+
+def test_double_quoted_and_camel_case_message_signals():
+    sig = ExceptionSignature(service="payments", exc_type="*fmt.wrapError",
+                             message='lookup "SAVE10": discountCode not found', frames=[], count=3)
+    c = commit("q", 5, ["services/payments/charge.go"], services=["payments"], changes=[FileChangeIn(
+        path="services/payments/charge.go", added_lines=[3],
+        added_text=['\tif discountCode == "SAVE10" {'])])
+    f = diff_feature(c, ctx(exceptions=[sig]), CFG)
+    assert "literal:SAVE10" in f.explanation and "identifier:discountCode" in f.explanation
 
 
 def test_diff_relevance_matches_exception_literals():

@@ -11,7 +11,13 @@ from irp.ranking.types import BehaviorObservation, ExceptionSignature, StackFram
 from irp.telemetry.clients import PrometheusClient
 
 FRAME_RE = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
-NORMALIZE_RE = re.compile(r"\b(?:\d+(?:\.\d+)?|[0-9a-f]{8,})\b")
+# Go: "pkg.(*T).method(args)" on one line, "\t/abs/path/file.go:123 +0x1f" on the next
+GO_FRAME_RE = re.compile(r"^(\S[^\n]*)\n\t(\S+\.go):(\d+)", re.MULTILINE)
+GO_ARGS_RE = re.compile(r"\([^()]*\)$")
+GO_CLOSURE_RE = re.compile(r"func\d+|\d+|gowrap\d+|deferwrap\d+")
+NORMALIZE_RE = re.compile(
+    r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+(?:\.\d+)?|[0-9a-f]{8,})\b"
+)
 
 # `or vector(0)`: before any 5xx has been recorded the error series does not exist at all.
 ERR_RATIO = (
@@ -116,13 +122,64 @@ def behavior_around(
     )
 
 
+def _map_path(path: str, container_prefix: str, repo_prefix: str) -> str:
+    if container_prefix and path.startswith(container_prefix) and "site-packages" not in path:
+        return repo_prefix + path[len(container_prefix):]
+    return path
+
+
+def go_function_name(qualified: str) -> str:
+    """'github.com/x/svc/orders.(*Saga).run.func1' -> 'run' (the enclosing declared function)."""
+    parts = qualified.rsplit("/", 1)[-1].split(".")
+    while len(parts) > 1 and GO_CLOSURE_RE.fullmatch(parts[-1]):
+        parts.pop()
+    return parts[-1]
+
+
+def is_go_trace(stacktrace: str) -> bool:
+    return bool(GO_FRAME_RE.search(stacktrace or ""))
+
+
 def parse_frames(stacktrace: str, container_prefix: str, repo_prefix: str) -> list[StackFrame]:
-    frames = []
-    for path, line, func in FRAME_RE.findall(stacktrace or ""):
-        if path.startswith(container_prefix) and "site-packages" not in path:
-            path = repo_prefix + path[len(container_prefix):]
-        frames.append(StackFrame(file=path, line=int(line), function=func))
-    return frames
+    """Parse Python or Go stack traces into frames ordered outermost call first."""
+    stacktrace = stacktrace or ""
+    if not is_go_trace(stacktrace):
+        return [
+            StackFrame(file=_map_path(path, container_prefix, repo_prefix), line=int(line), function=func)
+            for path, line, func in FRAME_RE.findall(stacktrace)
+        ]
+    innermost_first = []
+    for func_line, path, line in GO_FRAME_RE.findall(stacktrace):
+        func_line = func_line.strip()
+        if func_line.startswith("created by "):
+            qualified = func_line[len("created by "):].split(" in goroutine")[0]
+        else:
+            qualified = GO_ARGS_RE.sub("", func_line)
+        innermost_first.append((qualified, path, int(line)))
+    # In a recovered panic the frames above panic() are the recovery machinery.
+    panic_at = next((i for i, (q, _, _) in enumerate(innermost_first) if q == "panic"), None)
+    if panic_at is not None:
+        innermost_first = innermost_first[panic_at + 1:]
+    return [
+        StackFrame(file=_map_path(path, container_prefix, repo_prefix), line=line,
+                   function=go_function_name(qualified))
+        for qualified, path, line in reversed(innermost_first)
+    ]
+
+
+def exception_message(stacktrace: str, exc_type: str) -> str:
+    lines = (stacktrace or "").strip().splitlines()
+    if not lines:
+        return exc_type
+    if lines[0].startswith(("error: ", "panic: ")):  # Go: message leads the trace
+        return lines[0].split(": ", 1)[1]
+    last = lines[-1]  # Python: "ExcType: message" ends the traceback
+    return last.split(": ", 1)[1] if ": " in last else last
+
+
+def stacktrace_excerpt(stacktrace: str) -> str:
+    lines = (stacktrace or "").strip().splitlines()
+    return "\n".join(lines[:14] if is_go_trace(stacktrace) else lines[-8:])
 
 
 def normalize_message(msg: str) -> str:
@@ -138,9 +195,8 @@ def group_exceptions(
         exc = e.get("exception")
         if not exc:
             continue
-        stack = e.get("stacktrace", "")
-        last_line = stack.strip().splitlines()[-1] if stack.strip() else exc
-        message = last_line.split(": ", 1)[1] if ": " in last_line else last_line
+        stack = e.get("stacktrace") or ""
+        message = exception_message(stack, exc)
         key = (e.get("service"), exc, normalize_message(message))
         g = groups.setdefault(
             key,
@@ -175,7 +231,7 @@ def group_exceptions(
             "request_ids": g["request_ids"],
             "trace_ids": g["trace_ids"],
             "endpoints": sorted(g["endpoints"]),
-            "stacktrace_excerpt": "\n".join(g["stack"].strip().splitlines()[-8:]),
+            "stacktrace_excerpt": stacktrace_excerpt(g["stack"]),
         }
         out.append((sig, meta))
     return out
@@ -202,6 +258,9 @@ def summarize_traces(traces: list[dict]) -> dict:
             kind = _tag(sp, "span.kind")
             if kind:
                 ops[key]["kinds"].add(kind)
+            # db.system.name replaced db.system in OpenTelemetry semantic conventions 1.26+
+            if _tag(sp, "db.system.name") is not None or _tag(sp, "db.system") is not None:
+                ops[key]["db"] = True
             if _tag(sp, "error") in (True, "true") or _tag(sp, "otel.status_code") == "ERROR":
                 ops[key]["errors"] += 1
         if root:
@@ -224,6 +283,7 @@ def summarize_traces(traces: list[dict]) -> dict:
                 "p50_ms": round(durs[len(durs) // 2], 1),
                 "p95_ms": round(durs[min(len(durs) - 1, int(len(durs) * 0.95))], 1),
                 "kinds": sorted(d["kinds"]),
+                "db": d.get("db", False),
             }
         )
     stats.sort(key=lambda s: (-s["errors"], -s["p95_ms"]))

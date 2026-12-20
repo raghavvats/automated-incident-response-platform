@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from irp.config import Settings
 from irp.gitrepo import LocalGitRepo
+from irp.target import TargetProfile
 from irp.telemetry.clients import JaegerClient, LokiClient, PrometheusClient, TelemetryUnavailable
 from irp.topology import Topology
 
@@ -49,15 +50,20 @@ class IncidentSnapshot(BaseModel):
 @dataclass
 class Backends:
     settings: Settings
+    target: TargetProfile
     prom: PrometheusClient | None
     loki: LokiClient | None
     jaeger: JaegerClient | None
     git: LocalGitRepo | None
-    static_topology: Topology
     ranking_cfg: dict
     embedder: Any
+    chat_factory: Callable[[], Any]  # returns a fresh chat model (usage is tracked per investigation)
+    slack: Any  # object with chat_postMessage(channel=, text=, blocks=)
     session_factory: Callable  # context manager yielding a Session
-    slack: Any = None
+
+    @property
+    def static_topology(self) -> Topology:
+        return self.target.topology
 
 
 @dataclass
@@ -129,8 +135,8 @@ class ToolContext:
             self._onset = {"onset": onset, "method": f"metric threshold scan on {svc} {mode}",
                            "estimated": True, "evidence_id": eid}
         else:
-            # Alertmanager startsAt is after the rule's `for:` duration (20s) has elapsed.
-            onset = inc.started_at - timedelta(seconds=30)
+            # Alertmanager startsAt is after the rule's `for:` duration has elapsed.
+            onset = inc.started_at - timedelta(seconds=self.backends.target.rule_for_s + 10)
             self.note_gap("could not detect onset from metrics; using alert start minus rule duration")
             self._onset = {"onset": onset, "method": "alert start minus rule 'for' duration",
                            "estimated": True, "evidence_id": None}

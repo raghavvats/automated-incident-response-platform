@@ -1,7 +1,6 @@
 from irp.gitrepo import LocalGitRepo, enclosing_functions, parse_unified_diff
-from scenarios.catalog import CONFIG_FEE, PAYMENT_DISCOUNT
 
-from tests.conftest import apply_step
+from tests.conftest import CHARGE_GO, commit_edit, line_of
 
 DIFF = """diff --git a/services/payments/app.py b/services/payments/app.py
 index 1..2 100644
@@ -32,20 +31,31 @@ def test_enclosing_functions_innermost():
     assert enclosing_functions(src, [4]) == ["outer"]
 
 
-def test_local_repo_history_and_changes(demo_repo):
-    sha = apply_step(demo_repo, PAYMENT_DISCOUNT)
-    apply_step(demo_repo, CONFIG_FEE)
-    repo = LocalGitRepo(demo_repo)
+def test_enclosing_functions_go():
+    src = CHARGE_GO + "\nfunc (s *server) handle(w int) {\n\t_ = w\n}\n\nfunc Map[T any](x T) T { return x }\n"
+    lines = src.splitlines()
+    trim = next(i for i, ln in enumerate(lines, 1) if "TrimSpace" in ln)
+    neg = next(i for i, ln in enumerate(lines, 1) if "negative amount" in ln)
+    body = next(i for i, ln in enumerate(lines, 1) if ln == "\t_ = w")
+    one_liner = next(i for i, ln in enumerate(lines, 1) if ln.startswith("func Map"))
+    assert enclosing_functions(src, [trim, neg], "x/charge.go") == ["applyDiscount", "computeCharge"]
+    assert enclosing_functions(src, [body, one_liner], "x/charge.go") == ["handle", "Map"]
+    assert enclosing_functions(src, [3], "x/README.md") == []
+
+
+def test_local_repo_history_and_changes(go_repo):
+    sha = commit_edit(go_repo, "services/payments/charge.go", "if code == \"SAVE10\"",
+                      "if code == \"SAVE10\" || code == \"SAVE15\"", "accept SAVE15 promotion")
+    commit_edit(go_repo, "services/gateway/cache.go", "cacheTTLSeconds = 30", "cacheTTLSeconds = 60",
+                "longer cache")
+    repo = LocalGitRepo(go_repo)
     commits = repo.commits(limit=5)
     assert commits[1].sha == sha
-    assert commits[1].files == ["services/payments/app.py"]
-    assert commits[0].files == ["services/payments/config.yaml"]
+    assert commits[1].files == ["services/payments/charge.go"]
+    assert commits[0].files == ["services/gateway/cache.go"]
     changes = repo.file_changes(sha)
-    funcs = changes[0].functions
-    assert "apply_discount" in funcs and "compute_charge" in funcs
-    assert any("code.strip()" in t for t in changes[0].added_text)
-    lines = (demo_repo / "services/payments/app.py").read_text().splitlines()
-    strip_line = next(i for i, ln in enumerate(lines, 1) if "code.strip()" in ln)
-    assert repo.blame_line("HEAD", "services/payments/app.py", strip_line) == sha
-    import_line = next(i for i, ln in enumerate(lines, 1) if ln.startswith("import uuid"))
-    assert repo.blame_line("HEAD", "services/payments/app.py", import_line) != sha
+    assert changes[0].functions == ["applyDiscount"]
+    changed = line_of(go_repo, "services/payments/charge.go", "SAVE15")
+    assert repo.blame_line("HEAD", "services/payments/charge.go", changed) == sha
+    untouched = line_of(go_repo, "services/payments/charge.go", "func computeCharge")
+    assert repo.blame_line("HEAD", "services/payments/charge.go", untouched) != sha

@@ -14,7 +14,8 @@ weights:
 missing_penalty: 0.3
 
 temporal:
-  # Demo-scale constants. Production systems would use minutes-to-hours.
+  # Short constants suit environments that deploy every few minutes; production systems
+  # with hourly or daily deploys would use minutes-to-hours.
   tau_s: 300            # exp(-delta / tau) decay from deployment to anomaly onset
   onset_grace_s: 15     # onset detection granularity; deploys this close after onset still count
   lookback_s: 1800      # candidate window before onset
@@ -30,8 +31,7 @@ stack_trace:
 
 service:
   hop_scores: [1.0, 0.6, 0.3]   # same service, 1 hop, 2 hops; further = 0
-  shared_prefixes: ["services/common/"]
-  shared_score: 0.5
+  shared_score: 0.5             # shared code prefixes come from the target profile
 
 diff:
   literal: 0.5          # quoted literal from an exception message found in changed lines

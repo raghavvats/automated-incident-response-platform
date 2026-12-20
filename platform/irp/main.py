@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from irp import db
 from irp.agent.context import Backends
@@ -22,11 +21,11 @@ from irp.analysis import ERR_RATIO, P95
 from irp.config import get_settings
 from irp.ingest.alertmanager import AMPayload, add_event, process_payload, transition
 from irp.models import (
-    Alert, Deployment, Evidence, Incident, IncidentEvent, Investigation, InvestigationStep, Recommendation,
-    Report, RunbookChunk, utcnow,
+    Deployment, Evidence, Incident, Investigation, InvestigationStep, Recommendation, Report, RunbookChunk, utcnow,
 )
 from irp.reporting.postmortem import generate_postmortem
 from irp.runbooks.store import index_runbooks, search_runbooks
+from irp.setup import check_setup
 from irp.telemetry.clients import TelemetryUnavailable
 from irp.wiring import build_backends
 
@@ -41,10 +40,34 @@ app = FastAPI(title="Automated Incident Response Platform")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 state: dict = {}
 INGEST_LOCK = threading.Lock()
+SETUP_LOCK = threading.Lock()
+UNGATED = ("/api/setup", "/healthz", "/metrics")
 
 
 def backends() -> Backends:
     return state["backends"]
+
+
+def refresh_setup() -> dict:
+    """Validate integrations; build backends and index runbooks once everything is verified."""
+    settings = get_settings()
+    with SETUP_LOCK:
+        status = check_setup(settings)
+        if status["ready"] and "backends" not in state:
+            try:
+                state["backends"] = build_backends(settings)
+                with db.session_scope() as s:
+                    status["runbooks"] = index_runbooks(s, settings.runbooks_path, state["backends"].embedder)
+            except Exception as exc:  # noqa: BLE001 - surface wiring failures as a setup failure
+                state.pop("backends", None)
+                status["ready"] = False
+                status["checks"].append({"name": "initialization", "required": True, "ok": False,
+                                         "detail": f"{type(exc).__name__}: {exc}"})
+        status["ready"] = status["ready"] and "backends" in state
+        state["setup"] = status
+    for c in status["checks"]:
+        log.log(logging.INFO if c["ok"] else logging.WARNING, "setup %s: %s", c["name"], c["detail"])
+    return status
 
 
 @app.on_event("startup")
@@ -58,10 +81,26 @@ def startup() -> None:
         except Exception as exc:  # noqa: BLE001 - wait for the database container
             log.warning("database not ready (%s), retrying", exc)
             time.sleep(2)
-    state["backends"] = build_backends(settings)
-    if settings.runbooks_path.exists():
-        with db.session_scope() as s:
-            log.info("runbook index: %s", index_runbooks(s, settings.runbooks_path, state["backends"].embedder))
+    refresh_setup()
+
+
+@app.middleware("http")
+async def require_setup(request: Request, call_next):
+    path = request.url.path
+    if request.method != "OPTIONS" and not path.startswith(UNGATED) and not state.get("setup", {}).get("ready"):
+        return JSONResponse(status_code=503, content={
+            "detail": "platform is not set up; see /api/setup", "setup": state.get("setup")})
+    return await call_next(request)
+
+
+@app.get("/api/setup")
+def get_setup():
+    return state.get("setup") or {"ready": False, "checks": []}
+
+
+@app.post("/api/setup/recheck")
+def recheck_setup():
+    return refresh_setup()
 
 
 # --- helpers ------------------------------------------------------------------------------
@@ -300,8 +339,8 @@ class DeploymentIn(BaseModel):
     sha: str
     version: str | None = None
     deployed_at: datetime | None = None
-    deployed_by: str = "deploy-cli"
-    environment: str = "demo"
+    deployed_by: str = "unknown"
+    environment: str = "production"
 
 
 @app.post("/api/deployments")
@@ -328,7 +367,7 @@ def list_deployments(limit: int = 50):
 @app.get("/api/services/health")
 def services_health():
     prom = backends().prom
-    services = [s for s in backends().static_topology.services if s != "postgres"]
+    services = backends().target.services
     out = []
     for svc in services:
         def q(expr):
@@ -432,25 +471,9 @@ def list_runbooks():
                  "services": r.services.strip(",").split(","), "embedding_model": r.embedding_model} for r in rows]
 
 
-# --- demo environment admin -------------------------------------------------------------
-
-@app.post("/api/admin/reset-demo")
-def reset_demo():
-    """Clears incidents and deployments between scenario runs. Demo environment only."""
-    if os.getenv("ALLOW_DEMO_RESET", "0") != "1":
-        raise HTTPException(403, "demo reset disabled")
-    with db.session_scope() as s:
-        inv_ids = select(Investigation.id)
-        s.execute(delete(InvestigationStep).where(InvestigationStep.investigation_id.in_(inv_ids)))
-        s.execute(delete(Evidence).where(Evidence.investigation_id.in_(inv_ids)))
-        for model in (Investigation, Recommendation, Report, IncidentEvent, Alert, Incident, Deployment):
-            s.execute(delete(model))
-    return {"reset": True}
-
-
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok", "llm_mode": "openai" if get_settings().use_openai else "scripted"}
+    return {"status": "ok", "ready": bool(state.get("setup", {}).get("ready"))}
 
 
 @app.get("/metrics")

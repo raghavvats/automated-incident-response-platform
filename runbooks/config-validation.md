@@ -1,31 +1,29 @@
 ---
 id: config-validation
 title: Invalid configuration values
-services: [payments, orders, inventory, gateway]
+services: ["*"]
 ---
 # Invalid configuration values
 
 ## Symptoms
 
-- Every request on one code path fails immediately after a release, with errors such as
-  `ValueError: could not convert string to float`, `KeyError` on a configuration key, or a
-  YAML/JSON parse error.
-- The failing frames read values from `CONFIG[...]` or a `config.yaml` file.
-- Error ratio jumps to near 100% for the affected endpoint rather than a partial increase.
+- Every request on one code path fails immediately after a release, with parse or conversion
+  errors, missing configuration keys, or out-of-range values.
+- The failing frames read configuration (environment variables, config files, feature flags).
+- The error ratio jumps to near 100% for the affected endpoint rather than rising partially.
 
 ## Diagnosis
 
-1. Search the error logs for conversion errors and note the literal value in the message
-   (for example `'2.9%'`).
-2. Look for recent commits touching `config.yaml`, `.env`, or other configuration files of
-   the failing service and compare the old and new values and their types.
-3. Confirm the code that consumes the key expects a different type or unit
-   (for example a fraction such as `0.029` instead of a percentage string).
+1. Search the error logs for conversion or validation errors and note the literal value in
+   the message.
+2. Look for recent commits touching configuration files, environment defaults or flag
+   definitions of the failing service, and compare the old and new values, types and units.
+3. Confirm the code that consumes the value expects a different type or unit.
 
 ## Remediation
 
 - Revert the configuration change and redeploy the service (see `deployment-rollback`).
-- If the new format is intended, ship a code change that parses it before re-applying the config.
+- If the new format is intended, ship a code change that parses it before re-applying it.
 
 ## Prevention
 

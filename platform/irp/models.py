@@ -81,7 +81,7 @@ class Deployment(Base):
     version: Mapped[str] = mapped_column(String(64))
     deployed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     deployed_by: Mapped[str] = mapped_column(String(128), default="deploy-cli")
-    environment: Mapped[str] = mapped_column(String(32), default="demo")
+    environment: Mapped[str] = mapped_column(String(32), default="production")
 
 
 class Investigation(Base):

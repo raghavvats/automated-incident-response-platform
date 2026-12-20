@@ -1,7 +1,6 @@
-"""Investigation orchestration: LLM tool-calling loop or deterministic scripted policy.
+"""Investigation orchestration: an LLM tool-calling loop over typed, read-only tools.
 
-Both modes use the same typed tools, record every step in a structured execution trace,
-and attach evidence IDs to conclusions.
+Every step is recorded in a structured execution trace and conclusions cite evidence IDs.
 """
 
 from __future__ import annotations
@@ -16,15 +15,15 @@ from pydantic import BaseModel
 
 from irp.agent.context import AlertSnapshot, Backends, EvidenceItem, IncidentSnapshot, ToolContext
 from irp.agent.hypotheses import SUPPORT_ORDER, build_hypotheses
-from irp.agent.llm import OpenAIChat
 from irp.agent.tools import AGENT_TOOLS, REGISTRY
 from irp.ingest.alertmanager import add_event
 from irp.models import Evidence, Incident, Investigation, InvestigationStep
 
 log = logging.getLogger("irp.investigator")
 
-SYSTEM_PROMPT = """You are an incident investigation agent for a small e-commerce system
-(gateway -> orders -> {inventory, payments, postgres}). You only have read-only tools.
+SYSTEM_PROMPT = """You are an incident investigation agent for the system "{name}".
+Known service call graph (caller -> callee): {edges}.
+You only have read-only tools.
 
 Work iteratively:
 1. Inspect metrics, error logs and traces of the failing service and its dependencies.
@@ -128,41 +127,6 @@ def call_tool(ctx: ToolContext, rec: Recorder, name: str, args: dict | None = No
     return out
 
 
-# --- deterministic scripted policy -----------------------------------------------------
-
-def scripted_investigation(ctx: ToolContext, rec: Recorder) -> None:
-    inc = ctx.incident
-    others = [s for s in inc.affected_services if s != inc.service][:2]
-    rec.step("reasoning", f"Start with the failing service {inc.service} ({inc.triggering_metric}); "
-                          f"also affected: {others or 'none'}")
-    call_tool(ctx, rec, "get_service_metrics", {"service": inc.service})
-    for svc in others:
-        call_tool(ctx, rec, "get_service_metrics", {"service": svc})
-    call_tool(ctx, rec, "search_logs", {"service": inc.service})
-    for svc in others:
-        call_tool(ctx, rec, "search_logs", {"service": svc})
-    call_tool(ctx, rec, "retrieve_distributed_traces",
-              {"service": inc.service, "errors_only": inc.failure_mode == "error"})
-    deps = call_tool(ctx, rec, "get_service_dependencies", {"service": inc.service})
-    if deps and inc.failure_mode == "latency":
-        for callee in deps.downstream:
-            if callee != "postgres":
-                call_tool(ctx, rec, "retrieve_distributed_traces", {"service": callee})
-    deployments = call_tool(ctx, rec, "get_recent_deployments", {"lookback_minutes": 30})
-    if deployments and not deployments.deployments:
-        rec.step("reasoning", "No recent deployments: a code change is unlikely; focus on infrastructure "
-                              "and dependency signals")
-    call_tool(ctx, rec, "get_commit_history", {"lookback_minutes": 60})
-    rank = call_tool(ctx, rec, "rank_suspect_commits", {})
-    if rank and rank.result.ranked:
-        top = rank.result.ranked[0]
-        rec.step("reasoning", f"Ranking verdict {rank.result.verdict}: {rank.result.verdict_reason}. "
-                              f"Inspecting the diff of {top.short_sha}.", evidence_ids=rank.evidence_ids)
-        call_tool(ctx, rec, "get_commit_diff", {"sha": top.sha})
-        if len(rank.result.ranked) > 1 and rank.result.ranked[1].score >= top.score - 0.1:
-            call_tool(ctx, rec, "get_commit_diff", {"sha": rank.result.ranked[1].sha})
-
-
 def runbook_query(ctx: ToolContext) -> str:
     parts = [f"{ctx.incident.service} {ctx.incident.triggering_metric.replace('_', ' ')}"]
     if ctx.hypotheses:
@@ -182,10 +146,13 @@ def runbook_query(ctx: ToolContext) -> str:
 
 # --- LLM-driven loop --------------------------------------------------------------------
 
-def llm_investigation(ctx: ToolContext, rec: Recorder, llm: OpenAIChat, max_turns: int = 14) -> None:
+def llm_investigation(ctx: ToolContext, rec: Recorder, llm, max_turns: int = 14) -> None:
     tools = [REGISTRY[n].schema() for n in LLM_TOOL_NAMES] + EXTRA_TOOLS
+    target = ctx.backends.target
+    system = SYSTEM_PROMPT.format(name=target.name,
+                                  edges=", ".join(f"{a} -> {b}" for a, b in target.topology.edges))
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": "Investigate this incident:\n" + ctx.incident.model_dump_json(indent=1)},
     ]
     for _ in range(max_turns):
@@ -218,7 +185,7 @@ def llm_investigation(ctx: ToolContext, rec: Recorder, llm: OpenAIChat, max_turn
             break
 
 
-def llm_narrative(ctx: ToolContext, llm: OpenAIChat, rec: Recorder) -> dict:
+def llm_narrative(ctx: ToolContext, llm, rec: Recorder) -> dict:
     rank = ctx.results.get("rank_suspect_commits")
     payload = {
         "incident": ctx.incident.model_dump(mode="json"),
@@ -256,12 +223,11 @@ def llm_narrative(ctx: ToolContext, llm: OpenAIChat, rec: Recorder) -> dict:
 
 def run_investigation(incident_id: str, backends: Backends) -> int:
     settings = backends.settings
-    use_llm = settings.use_openai and bool(settings.openai_api_key)
+    llm = backends.chat_factory()
     with backends.session_factory() as s:
         incident = s.get(Incident, incident_id)
         snap = snapshot(incident)
-        inv = Investigation(incident_id=incident_id, llm_mode="openai" if use_llm else "scripted",
-                            model=settings.openai_model if use_llm else None)
+        inv = Investigation(incident_id=incident_id, llm_mode="openai", model=llm.model)
         s.add(inv)
         if incident.status in ("open", "investigated"):
             incident.status = "investigating"
@@ -271,15 +237,11 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
     rec = Recorder(backends, inv_id)
     ctx = ToolContext(incident=snap, backends=backends, investigation_id=inv_id, on_evidence=rec.evidence)
     ctx.now = min(ctx.now, snap.started_at + timedelta(seconds=settings.analysis_horizon_s))
-    llm = OpenAIChat(settings.openai_api_key, settings.openai_model) if use_llm else None
     emb_tokens_before = getattr(backends.embedder, "tokens_used", 0)
     t0 = time.perf_counter()
     error = None
     try:
-        if llm:
-            llm_investigation(ctx, rec, llm)
-        else:
-            scripted_investigation(ctx, rec)
+        llm_investigation(ctx, rec, llm)
         if "rank_suspect_commits" not in ctx.results:
             rec.step("reasoning", "rank_suspect_commits not yet run; running it to complete the brief")
             call_tool(ctx, rec, "rank_suspect_commits", {})
@@ -295,12 +257,11 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
         ctx.hypotheses = merged
         for h in rule_hyps:
             rec.step("hypothesis", f"[{h['support']}] {h['statement']}", args=h, evidence_ids=h["evidence_ids"])
-        if "retrieve_runbooks" not in ctx.results or not llm:
+        if "retrieve_runbooks" not in ctx.results:
             call_tool(ctx, rec, "retrieve_runbooks", {"query": runbook_query(ctx)})
         if "estimate_user_impact" not in ctx.results:
             call_tool(ctx, rec, "estimate_user_impact", {})
-        if llm:
-            ctx.results["narrative"] = llm_narrative(ctx, llm, rec)
+        ctx.results["narrative"] = llm_narrative(ctx, llm, rec)
         call_tool(ctx, rec, "generate_incident_brief", {})
         call_tool(ctx, rec, "publish_slack_notification", {})
         status = "completed"
@@ -315,10 +276,9 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
         inv.finished_at = datetime.now(timezone.utc)
         inv.duration_s = round(duration, 2)
         inv.error = error
-        if llm:
-            inv.prompt_tokens = llm.usage.prompt_tokens
-            inv.completion_tokens = llm.usage.completion_tokens
-            inv.cost_usd = round(llm.usage.cost_usd, 6)
+        inv.prompt_tokens = llm.usage.prompt_tokens
+        inv.completion_tokens = llm.usage.completion_tokens
+        inv.cost_usd = round(llm.usage.cost_usd, 6)
         emb_tokens = getattr(backends.embedder, "tokens_used", 0) - emb_tokens_before
         rank = ctx.results.get("rank_suspect_commits")
         inv.result = _jsonable({
@@ -332,9 +292,9 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
             "impact": ctx.results["estimate_user_impact"].model_dump(mode="json")
             if "estimate_user_impact" in ctx.results else None,
             "gaps": ctx.gaps,
-            "llm_calls": llm.usage.calls if llm else 0,
+            "llm_calls": llm.usage.calls,
             "embedding_tokens": emb_tokens,
-            "cost_priced": llm.usage.priced if llm else True,
+            "cost_priced": llm.usage.priced,
         })
         incident = s.get(Incident, snap.id)
         if incident.status == "investigating":

@@ -11,7 +11,21 @@ from irp.agent.context import ToolContext
 
 SUPPORT_ORDER = {"strong": 0, "moderate": 1, "weak": 2}
 CONFIG_SUFFIXES = (".yaml", ".yml", ".json", ".toml", ".env", ".ini", ".cfg")
-TIMEOUT_RE = re.compile(r"(\w+) timed out")
+TIMEOUT_RE = re.compile(r"timed out|deadline exceeded|timeout", re.IGNORECASE)
+
+
+def timeout_peer(message: str, own_service: str, services: list[str]) -> str | None:
+    """The service a timeout message is about: the first known peer service it names."""
+    if not TIMEOUT_RE.search(message):
+        return None
+    hits = []
+    for svc in services:
+        if svc == own_service:
+            continue
+        m = re.search(rf"(?<![\w-]){re.escape(svc)}(?![\w-])", message)
+        if m:
+            hits.append((m.start(), svc))
+    return min(hits)[1] if hits else None
 
 
 def build_hypotheses(ctx: ToolContext) -> list[dict]:
@@ -71,13 +85,14 @@ def build_hypotheses(ctx: ToolContext) -> list[dict]:
                     "evidence_ids": list(out.evidence_ids),
                 })
     downstream: dict[str, list[str]] = {}
+    topo = ctx.results.get("topology") or ctx.backends.static_topology
     for key, out in ctx.results.items():
         if not key.startswith("logs:"):
             continue
         for exc in out.exceptions:
-            m = TIMEOUT_RE.search(exc.signature.message)
-            if m:
-                downstream.setdefault(m.group(1), []).append(exc.evidence_id)
+            peer = timeout_peer(exc.signature.message, exc.signature.service, topo.services)
+            if peer:
+                downstream.setdefault(peer, []).append(exc.evidence_id)
     for svc, ev in downstream.items():
         hyps.append({
             "statement": f"Downstream dependency '{svc}' is timing out, failing callers",

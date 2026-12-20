@@ -1,0 +1,37 @@
+# Onboarding profile for https://github.com/raghavvats/distributed-order-fulfillment.
+# Describes how to read the target's source tree and telemetry. Derived from the target's
+# README, Dockerfiles, shared libraries and docs/call_edges.md.
+name: distributed-order-fulfillment
+
+source:
+  service_dir: services        # per-service code lives in services/<service>/
+  shared_prefixes: [libs/]     # code compiled into every service
+  stack_path_prefix: /src/     # Dockerfile WORKDIR; Go stack traces carry absolute build paths
+  repo_path_prefix: ""         # /src/<path> is <path> in the repository
+
+exceptions:
+  # Error types that only report that an outbound call failed. When the callee's own error is
+  # visible, these wrappers are not treated as root exceptions.
+  wrapper_types: ["*httpx.Error"]
+
+alerting:
+  rule_for_s: 60               # `for:` duration of the Prometheus alert rules
+
+edge_service: gateway          # user-facing service used for impact estimation
+datastores: [postgres]         # topology nodes without HTTP metrics
+
+# Static call graph (caller -> callee); merged with dependencies observed in traces.
+topology:
+  edges:
+    - [gateway, orders]
+    - [gateway, inventory]
+    - [orders, inventory]
+    - [orders, payments]
+    - [orders, fulfillment]
+    - [fulfillment, payments]
+    - [fulfillment, orders]
+    - [payments, payment-provider]
+    - [orders, postgres]
+    - [inventory, postgres]
+    - [payments, postgres]
+    - [fulfillment, postgres]

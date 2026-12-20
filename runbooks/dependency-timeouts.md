@@ -1,29 +1,33 @@
 ---
 id: dependency-timeouts
 title: Downstream dependency timeouts
-services: [orders, inventory, payments, gateway]
+services: ["*"]
 ---
 # Downstream dependency timeouts
 
 ## Symptoms
 
-- Callers log `DownstreamError: <service> timed out after 1.0s`; gateway returns 502/504.
-- The dependency shows high latency (p95 above the caller's timeout) but few errors of its own.
-- No correlated code deployment, or the dependency's latency increase starts independently of releases.
+- Callers log timeout errors (`deadline exceeded`, `timed out`) for calls to one dependency;
+  edge services return 502/504.
+- The dependency shows high latency (p95 above the caller's timeout) but few errors of its own,
+  or the network path to it is degraded.
+- No correlated code deployment, or the latency increase starts independently of releases.
 
 ## Diagnosis
 
-1. Confirm in traces that the client span from the caller ends at the timeout while the
-   server span of the dependency is still running or slow.
+1. Confirm in traces that the caller's client span ends at the timeout while the dependency's
+   server span is still running, slow, or missing entirely (network or proxy issue).
 2. Check the dependency's own latency, saturation (CPU, connection pools) and network path.
-3. Check whether the slowness is limited to one endpoint (for example `/stock/{sku}`).
+3. Check outbound call metrics by peer and outcome to see which caller/peer pair times out.
+4. If a release preceded the onset, check whether it changed client timeouts, retry counts or
+   backoff for that dependency.
 
 ## Remediation
 
 - Restore the dependency's health (restart unhealthy instances, roll back infrastructure or
   network changes) after approval.
-- Temporarily raise the caller timeout only if the dependency is healthy but slower, and
-  enable graceful degradation where possible.
+- Roll back a release that shortened timeouts or removed retries (see `deployment-rollback`).
+- Temporarily raise the caller timeout only if the dependency is healthy but slower.
 
 ## Prevention
 

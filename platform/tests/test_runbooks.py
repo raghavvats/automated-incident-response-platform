@@ -1,10 +1,9 @@
 from pathlib import Path
 
-import pytest
-
 from irp.runbooks.chunker import chunk_runbook, load_runbooks
-from irp.runbooks.embedder import HashingEmbedder
 from irp.runbooks.store import index_runbooks, search_runbooks
+
+from tests.fakes import FakeEmbedder
 
 RUNBOOKS = Path(__file__).resolve().parents[2] / "runbooks"
 
@@ -17,33 +16,29 @@ def test_chunker_splits_on_h2_and_keeps_metadata():
     assert chunks[0].services == ["orders"]
 
 
-def test_all_runbooks_parse():
+def test_all_runbooks_parse_and_are_service_agnostic():
     chunks = load_runbooks(RUNBOOKS)
     ids = {c.runbook_id for c in chunks}
-    assert {"payments-5xx", "config-validation", "api-contract-breaks", "latency-regression",
-            "database-slowdown", "dependency-timeouts", "deployment-rollback"} <= ids
+    assert {"errors-after-release", "config-validation", "api-contract-breaks", "latency-regression",
+            "database-slowdown", "dependency-timeouts", "deployment-rollback", "edge-5xx-triage",
+            "resource-saturation"} <= ids
+    assert all(c.services == ["*"] for c in chunks)
 
 
-@pytest.mark.parametrize("query,service,expected", [
-    ("payments AttributeError NoneType object has no attribute strip discount code", "payments", "payments-5xx"),
-    ("ValueError could not convert string to float '2.9%' config fee_rate", "payments", "config-validation"),
-    ("orders KeyError 'available' parsing inventory stock response field", "orders", "api-contract-breaks"),
-    ("database span db.insert_order p95 900ms slow insert", "orders", "database-slowdown"),
-    ("inventory timed out after 1.0s DownstreamError timeout", "inventory", "dependency-timeouts"),
-])
-def test_retrieval_with_service_filter(session_factory, query, service, expected):
-    emb = HashingEmbedder()
+def test_service_filter_keeps_matching_and_wildcard_runbooks(session_factory, tmp_path):
+    (tmp_path / "a.md").write_text("---\nid: a\ntitle: A\nservices: [orders]\n---\n# A\n\n## S\n\norders slow\n")
+    (tmp_path / "b.md").write_text("---\nid: b\ntitle: B\nservices: [payments]\n---\n# B\n\n## S\n\norders slow\n")
+    (tmp_path / "c.md").write_text("---\nid: c\ntitle: C\nservices: [\"*\"]\n---\n# C\n\n## S\n\nanything\n")
+    emb = FakeEmbedder()
     with session_factory() as s:
-        stats = index_runbooks(s, RUNBOOKS, emb)
-        assert stats["embedded"] == stats["chunks"]
-        results = search_runbooks(s, query, emb, [service], k=4)
+        index_runbooks(s, tmp_path, emb)
+        results = search_runbooks(s, "orders slow", emb, ["orders"], k=5)
     assert results[0]["service_filter_applied"]
-    assert expected in [r["runbook_id"] for r in results]
-    assert all(service in r["services"] or "*" in r["services"] for r in results)
+    assert {r["runbook_id"] for r in results} == {"a", "c"}
 
 
 def test_reindex_is_incremental(session_factory):
-    emb = HashingEmbedder()
+    emb = FakeEmbedder()
     with session_factory() as s:
         index_runbooks(s, RUNBOOKS, emb)
     with session_factory() as s:

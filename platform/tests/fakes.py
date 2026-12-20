@@ -1,9 +1,15 @@
-"""In-memory stand-ins for Prometheus, Loki and Jaeger used by unit and end-to-end tests."""
+"""Test-only stand-ins for telemetry backends, the chat model, embeddings and Slack."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 from datetime import datetime
+
+from irp.agent.llm import LLMReply, ToolCall, Usage
+from irp.db import EMBEDDING_DIM
 
 SVC_RE = re.compile(r'service="([^"]+)"')
 WIN_RE = re.compile(r"\[(\d+)([smh])\]")
@@ -109,3 +115,76 @@ class FakeJaeger:
 
     def dependencies(self, end, lookback_s):
         return self._deps
+
+
+class FakeEmbedder:
+    """Hashed bag-of-words vectors: enough for retrieval plumbing tests, not semantics."""
+
+    name = "test-hashing"
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        out = []
+        for text in texts:
+            vec = [0.0] * EMBEDDING_DIM
+            for w in re.findall(r"[a-z0-9_]+", text.lower()):
+                vec[int(hashlib.md5(w.encode()).hexdigest(), 16) % EMBEDDING_DIM] += 1.0
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            out.append([v / norm for v in vec])
+        return out
+
+
+class FakeSlack:
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.posts: list[dict] = []
+
+    def chat_postMessage(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("channel_not_found")
+        self.posts.append(kwargs)
+        return {"ok": True, "ts": f"{len(self.posts)}.0001"}
+
+
+class FakeChat:
+    """Plays the role of the tool-calling model with a fixed investigation policy: gather
+    telemetry, rank commits, read the top diff, finish. Narrative requests get a short summary."""
+
+    model = "fake-model"
+
+    def __init__(self):
+        self.usage = Usage()
+        self.turn = 0
+
+    def _reply(self, calls: list[tuple[str, dict]], content: str | None = None) -> LLMReply:
+        self.usage.add(self.model, 100, 20)
+        tcs = [ToolCall(f"call{self.turn}_{i}", name, args) for i, (name, args) in enumerate(calls)]
+        raw = {"role": "assistant", "content": content, "tool_calls": [
+            {"id": t.id, "type": "function", "function": {"name": t.name, "arguments": json.dumps(t.arguments)}}
+            for t in tcs]}
+        return LLMReply(content=content, tool_calls=tcs, raw_message=raw, tokens=120)
+
+    def chat(self, messages, tools=None, json_mode=False) -> LLMReply:
+        if json_mode:
+            self.usage.add(self.model, 100, 40)
+            return LLMReply(content=json.dumps({"executive_summary": "Summary from the model [E1].",
+                                                "commit_explanations": {}}), tokens=140)
+        incident = json.loads(messages[1]["content"].split("\n", 1)[1])
+        svc = incident["service"]
+        self.turn += 1
+        if self.turn == 1:
+            return self._reply([
+                ("get_service_metrics", {"service": svc}),
+                ("search_logs", {"service": svc}),
+                ("retrieve_distributed_traces", {"service": svc}),
+                ("get_service_dependencies", {"service": svc}),
+                ("get_recent_deployments", {"lookback_minutes": 30}),
+                ("get_commit_history", {"lookback_minutes": 60}),
+                ("rank_suspect_commits", {}),
+            ], "Gathering telemetry and ranking recent deployments.")
+        if self.turn == 2:
+            for m in messages:
+                if m.get("role") == "tool" and '"ranked"' in m["content"]:
+                    top = re.search(r'"ranked": \[\{"rank": 1, "sha": "([0-9a-f]+)"', m["content"])
+                    if top:
+                        return self._reply([("get_commit_diff", {"sha": top.group(1)})])
+        return self._reply([("finish", {"summary": "evidence gathered"})])

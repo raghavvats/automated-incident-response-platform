@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+GO_FUNC_RE = re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[\[(]")
 
 
 @dataclass
@@ -97,16 +98,41 @@ def parse_unified_diff(diff: str) -> list[FileChange]:
     return list(merged.values())
 
 
-def enclosing_functions(source: str, lines: list[int]) -> list[str]:
+def _python_spans(source: str) -> list[tuple[int, int, str]]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    spans = [
+    return [
         (node.lineno, getattr(node, "end_lineno", node.lineno), node.name)
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
+
+
+def _go_spans(source: str) -> list[tuple[int, int, str]]:
+    """Top-level Go funcs and methods; gofmt closes them with '}' at column 0."""
+    spans = []
+    lines = source.splitlines()
+    for i, text in enumerate(lines):
+        m = GO_FUNC_RE.match(text)
+        if not m:
+            continue
+        end = i
+        if not text.rstrip().endswith("}"):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].startswith("}")), len(lines) - 1)
+        spans.append((i + 1, end + 1, m.group(1)))
+    return spans
+
+
+SPAN_PARSERS = {".py": _python_spans, ".go": _go_spans}
+
+
+def enclosing_functions(source: str, lines: list[int], path: str = "x.py") -> list[str]:
+    parser = SPAN_PARSERS.get(Path(path).suffix)
+    if parser is None:
+        return []
+    spans = parser(source)
     found: list[str] = []
     for ln in lines:
         # innermost function containing the line
@@ -141,7 +167,8 @@ class LocalGitRepo:
         self, since: datetime | None = None, until: datetime | None = None, paths: list[str] | None = None,
         limit: int = 50,
     ) -> list[CommitInfo]:
-        args = ["log", f"-n{limit}", "--name-only", "--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%B%x1f"]
+        # --all: deployable commits may live on release branches, not only on HEAD
+        args = ["log", "--all", f"-n{limit}", "--name-only", "--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%B%x1f"]
         if since:
             args.append(f"--since={since.isoformat()}")
         if until:
@@ -196,16 +223,16 @@ class LocalGitRepo:
     def file_changes(self, sha: str) -> list[FileChange]:
         changes = parse_unified_diff(self.diff(sha))
         for ch in changes:
-            if ch.path.endswith(".py"):
+            if Path(ch.path).suffix in SPAN_PARSERS:
                 src = self.file_at(sha, ch.path)
                 if src:
                     lines = ch.added_lines or ch.removed_lines
-                    ch.functions = enclosing_functions(src, lines)
+                    ch.functions = enclosing_functions(src, lines, ch.path)
                     if not ch.added_lines and ch.removed_lines:
                         # pure deletion: look the removed lines up in the parent version
                         parent = self.file_at(f"{sha}^", ch.path)
                         if parent:
-                            ch.functions = enclosing_functions(parent, ch.removed_lines)
+                            ch.functions = enclosing_functions(parent, ch.removed_lines, ch.path)
         return changes
 
 

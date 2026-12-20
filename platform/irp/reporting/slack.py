@@ -1,4 +1,4 @@
-"""Slack delivery of incident briefs, with a local preview mode when Slack is not configured."""
+"""Slack delivery of incident briefs."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from sqlalchemy import select
 from irp.models import Report
 
 
-def build_blocks(data: dict, dashboard_url: str = "http://localhost:3000") -> list[dict]:
+def build_blocks(data: dict, dashboard_url: str) -> list[dict]:
     top = data["hypotheses"][0] if data.get("hypotheses") else None
     commits = data.get("suspect_commits", [])[:3]
     impact = {m["name"]: m for m in data.get("impact", [])}
@@ -37,7 +37,7 @@ def build_blocks(data: dict, dashboard_url: str = "http://localhost:3000") -> li
 
 def publish_latest_brief(ctx, channel: str | None = None) -> dict:
     settings = ctx.backends.settings
-    channel = channel or settings.slack_channel or None
+    channel = channel or settings.slack_channel
     with ctx.backends.session_factory() as s:
         report = s.scalars(
             select(Report).where(Report.incident_id == ctx.incident.id, Report.kind == "brief")
@@ -45,18 +45,12 @@ def publish_latest_brief(ctx, channel: str | None = None) -> dict:
         ).first()
         if report is None:
             return {"delivered": False, "mode": "none", "channel": channel, "detail": "no brief generated yet"}
-        blocks = build_blocks(report.data)
-        if settings.slack_bot_token and channel:
-            try:
-                from slack_sdk import WebClient
-
-                resp = WebClient(token=settings.slack_bot_token).chat_postMessage(
-                    channel=channel, text=report.data["executive_summary"][:300], blocks=blocks)
-                report.delivery = {"mode": "slack", "channel": channel, "ts": resp.get("ts")}
-                return {"delivered": True, "mode": "slack", "channel": channel, "detail": f"ts={resp.get('ts')}"}
-            except Exception as exc:  # noqa: BLE001 - delivery failure must not fail the investigation
-                report.delivery = {"mode": "slack_failed", "channel": channel, "error": str(exc), "payload": blocks}
-                return {"delivered": False, "mode": "slack_failed", "channel": channel, "detail": str(exc)}
-        report.delivery = {"mode": "preview", "channel": channel, "payload": blocks}
-        return {"delivered": False, "mode": "preview", "channel": channel,
-                "detail": "Slack not configured; preview stored with the report"}
+        blocks = build_blocks(report.data, settings.dashboard_url)
+        try:
+            resp = ctx.backends.slack.chat_postMessage(
+                channel=channel, text=report.data["executive_summary"][:300], blocks=blocks)
+        except Exception as exc:  # noqa: BLE001 - delivery failure must not fail the investigation
+            report.delivery = {"mode": "slack_failed", "channel": channel, "error": str(exc)}
+            return {"delivered": False, "mode": "slack_failed", "channel": channel, "detail": str(exc)}
+        report.delivery = {"mode": "slack", "channel": channel, "ts": resp.get("ts")}
+        return {"delivered": True, "mode": "slack", "channel": channel, "detail": f"ts={resp.get('ts')}"}

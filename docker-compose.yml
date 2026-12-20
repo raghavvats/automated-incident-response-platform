@@ -1,17 +1,8 @@
 name: irp
 
-x-service: &demo-service
-  build: ./services
-  restart: unless-stopped
-  environment: &demo-env
-    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
-    LOKI_URL: http://loki:3100
-    SHOP_DATABASE_URL: postgresql://irp:irp@postgres:5432/shop
-  volumes:
-    - ./var/demo-repo/services:/app
-  depends_on:
-    postgres:
-      condition: service_healthy
+# The platform observes an external system: its Prometheus, Loki and Jaeger, its Alertmanager
+# (which posts to /api/alerts/alertmanager) and its deploy tooling (which posts to
+# /api/deployments). Configure everything in .env (see .env.example).
 
 services:
   postgres:
@@ -19,117 +10,41 @@ services:
     environment:
       POSTGRES_USER: irp
       POSTGRES_PASSWORD: irp
-      POSTGRES_DB: postgres
-    ports: ["5433:5432"]
+      POSTGRES_DB: irp
     volumes:
-      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U irp -d irp"]
       interval: 3s
       retries: 20
 
-  otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.116.1
-    command: ["--config=/etc/otelcol/config.yaml"]
-    volumes:
-      - ./infra/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
-    depends_on: [jaeger]
-
-  jaeger:
-    image: jaegertracing/all-in-one:1.64.0
-    environment:
-      COLLECTOR_OTLP_ENABLED: "true"
-    ports: ["16686:16686"]
-
-  loki:
-    image: grafana/loki:3.3.2
-    command: ["-config.file=/etc/loki/config.yaml"]
-    volumes:
-      - ./infra/loki/config.yaml:/etc/loki/config.yaml:ro
-    ports: ["3100:3100"]
-
-  prometheus:
-    image: prom/prometheus:v3.0.1
-    volumes:
-      - ./infra/prometheus:/etc/prometheus:ro
-    ports: ["9090:9090"]
-
-  alertmanager:
-    image: prom/alertmanager:v0.27.0
-    command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
-    volumes:
-      - ./infra/alertmanager:/etc/alertmanager:ro
-    ports: ["9093:9093"]
-
-  grafana:
-    image: grafana/grafana:11.4.0
-    environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
-    volumes:
-      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
-    ports: ["3001:3000"]
-
-  gateway:
-    <<: *demo-service
-    environment:
-      <<: *demo-env
-      SERVICE: gateway
-    ports: ["8080:8000"]
-
-  orders:
-    <<: *demo-service
-    environment:
-      <<: *demo-env
-      SERVICE: orders
-
-  payments:
-    <<: *demo-service
-    environment:
-      <<: *demo-env
-      SERVICE: payments
-
-  inventory:
-    <<: *demo-service
-    environment:
-      <<: *demo-env
-      SERVICE: inventory
-      DEMO_FAULTS: "1"
-    ports: ["8081:8000"]
-
-  traffic:
-    build: ./traffic
-    restart: unless-stopped
-    environment:
-      GATEWAY_URL: http://gateway:8000
-      TRAFFIC_RPS: "8"
-    depends_on: [gateway]
-
   platform:
     build: ./platform
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+psycopg://irp:irp@postgres:5432/irp
-      PROMETHEUS_URL: http://prometheus:9090
-      LOKI_URL: http://loki:3100
-      JAEGER_URL: http://jaeger:16686
-      DEMO_REPO_PATH: /demo-repo
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://host.docker.internal:9090}
+      LOKI_URL: ${LOKI_URL:-http://host.docker.internal:3100}
+      JAEGER_URL: ${JAEGER_URL:-http://host.docker.internal:16686}
+      TARGET_REPO_PATH: ${TARGET_REPO_DIR:+/target-repo}
+      GITHUB_REPO: ${GITHUB_REPO:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      TARGET_PROFILE: ${TARGET_PROFILE:-}
+      TARGETS_DIR: /targets
       RUNBOOKS_PATH: /runbooks
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       SLACK_CHANNEL: ${SLACK_CHANNEL:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      GITHUB_REPO: ${GITHUB_REPO:-}
-      LLM_MODE: ${LLM_MODE:-auto}
+      DASHBOARD_URL: ${DASHBOARD_URL:-http://localhost:3001}
       INVESTIGATION_DELAY_S: ${INVESTIGATION_DELAY_S:-25}
-      ALLOW_DEMO_RESET: "1"
     volumes:
-      - ./var/demo-repo:/demo-repo:ro
+      - ${TARGET_REPO_DIR:-./.no-target-repo}:/target-repo:ro
+      - ./targets:/targets:ro
       - ./runbooks:/runbooks:ro
-    ports: ["8000:8000"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports: ["${PLATFORM_PORT:-8000}:8000"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -139,7 +54,7 @@ services:
     restart: unless-stopped
     environment:
       PLATFORM_URL: http://platform:8000
-    ports: ["3000:3000"]
+    ports: ["${DASHBOARD_PORT:-3001}:3000"]
     depends_on: [platform]
 
 volumes:

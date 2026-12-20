@@ -31,19 +31,29 @@ LITERAL_STOPLIST = {
     "nonetype", "str", "int", "float", "dict", "list", "object", "error", "detail", "none", "true", "false",
 }
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-QUOTED_RE = re.compile(r"'([^'\n]{2,60})'")
-IDENT_RE = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
+QUOTED_RE = re.compile(r"""'([^'\n]{2,60})'|"([^"\n]{2,60})\"""")
+# snake_case and camelCase identifiers; plain words are too common to be signals
+IDENT_RE = re.compile(r"\b(?:[a-z]+(?:_[a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+)\b")
 
 
-def load_config(path: Path | None = None) -> dict:
-    return yaml.safe_load(Path(path or DEFAULT_CONFIG).read_text())
+def load_config(path: Path | None = None, overrides: dict | None = None) -> dict:
+    cfg = yaml.safe_load(Path(path or DEFAULT_CONFIG).read_text())
+    cfg.update(overrides or {})
+    cfg.setdefault("source", {"service_dir": "services", "shared_prefixes": []})
+    cfg.setdefault("wrapper_exceptions", [])
+    return cfg
 
 
-def service_of_path(path: str) -> str | None:
+def service_of_path(path: str, service_dir: str = "services") -> str | None:
     parts = path.split("/")
-    if len(parts) >= 3 and parts[0] == "services":
+    if len(parts) >= 3 and parts[0] == service_dir:
         return parts[1]
     return None
+
+
+def is_project_frame(path: str) -> bool:
+    """Frames mapped to repository-relative paths; library and runtime frames stay absolute."""
+    return bool(path) and not path.startswith("/") and "site-packages" not in path
 
 
 def _clip(x: float) -> float:
@@ -70,12 +80,13 @@ def temporal_feature(c: CandidateCommit, ctx: IncidentContext, cfg: dict) -> Fea
 
 
 def _project_frames(sig: ExceptionSignature) -> list:
-    return [f for f in sig.frames if f.file.startswith("services/")]
+    return [f for f in sig.frames if is_project_frame(f.file)]
 
 
 def stack_trace_feature(c: CandidateCommit, ctx: IncidentContext, cfg: dict) -> FeatureScore:
     w = cfg["weights"]["stack_trace"]
     scfg = cfg["stack_trace"]
+    sdir = cfg["source"]["service_dir"]
     sigs = [s for s in ctx.exceptions if _project_frames(s)]
     if not sigs:
         return FeatureScore(name="stack_trace", value=None, weight=w, explanation="no stack traces observed")
@@ -105,7 +116,7 @@ def stack_trace_feature(c: CandidateCommit, ctx: IncidentContext, cfg: dict) -> 
                         level, note = scfg["function"], f"changed function {frame.function}() in {frame.file}"
                     else:
                         level, note = scfg["file"], f"changed implicated file {frame.file}"
-                elif service_of_path(ch.path) and service_of_path(ch.path) == service_of_path(frame.file):
+                elif service_of_path(ch.path, sdir) and service_of_path(ch.path, sdir) == service_of_path(frame.file, sdir):
                     level, note = scfg["service_dir"], f"changed {ch.path} in same service as {frame.file}"
                 if level * fw > sig_best:
                     sig_best, sig_note = level * fw, note
@@ -122,9 +133,13 @@ def stack_trace_feature(c: CandidateCommit, ctx: IncidentContext, cfg: dict) -> 
 def service_feature(c: CandidateCommit, ctx: IncidentContext, cfg: dict, topo: Topology) -> FeatureScore:
     w = cfg["weights"]["service"]
     scfg = cfg["service"]
-    shared = any(p.startswith(tuple(scfg["shared_prefixes"])) for p in c.files)
-    services = {s for s in (service_of_path(p) for p in c.files) if s} | set(c.deployed_services)
-    services -= {p.split("/")[1] for p in scfg["shared_prefixes"]}
+    src = cfg["source"]
+    shared_prefixes = tuple(src["shared_prefixes"])
+    shared_files = [p for p in c.files if shared_prefixes and p.startswith(shared_prefixes)]
+    own_files = [p for p in c.files if p not in shared_files]
+    shared = bool(shared_files)
+    services = {s for s in (service_of_path(p, src["service_dir"]) for p in own_files) if s}
+    services |= set(c.deployed_services)
     best, note = 0.0, "commit does not touch any service on the incident path"
     for svc in services:
         d = topo.distance(svc, ctx.service)
@@ -143,13 +158,15 @@ def incident_signals(ctx: IncidentContext, cfg: dict) -> list[tuple[str, str, fl
     """(kind, needle, weight) signals describing the observed failure."""
     dcfg = cfg["diff"]
     signals: dict[tuple[str, str], float] = {}
+    generic_types = {"Exception", *cfg["wrapper_exceptions"]}
     for sig in ctx.exceptions:
-        for lit in QUOTED_RE.findall(sig.message):
+        for single, double in QUOTED_RE.findall(sig.message):
+            lit = single or double
             if lit.lower() not in LITERAL_STOPLIST:
                 signals[("literal", lit)] = dcfg["literal"]
         for ident in IDENT_RE.findall(sig.message):
             signals.setdefault(("identifier", ident), dcfg["identifier"])
-        if sig.exc_type and sig.exc_type not in ("Exception", "DownstreamError"):
+        if sig.exc_type and sig.exc_type not in generic_types:
             signals[("exception_type", sig.exc_type)] = dcfg["exception_type"]
     for ep in ctx.endpoints:
         for seg in ep.strip("/").split("/"):
@@ -265,7 +282,8 @@ def rank_commits(
     scored = []
     for c in candidates:
         score, coverage, feats = score_commit(c, ctx, cfg, topo)
-        services = sorted({s for s in (service_of_path(p) for p in c.files) if s} | set(c.deployed_services))
+        services = sorted({s for s in (service_of_path(p, cfg["source"]["service_dir"]) for p in c.files) if s}
+                          | set(c.deployed_services))
         scored.append((score, c.deployed_at.timestamp() if c.deployed_at else 0.0, c, coverage, feats, services))
     scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
     ranked = [
