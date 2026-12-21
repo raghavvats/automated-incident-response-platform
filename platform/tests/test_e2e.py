@@ -207,6 +207,42 @@ def test_unrelated_deploy_right_after_culprit_is_not_blamed(session_factory, go_
         assert behavioral["value"] is None or behavioral["value"] < 0.3
 
 
+def test_commit_replaced_before_onset_is_not_blamed(session_factory, go_repo):
+    """A bad orders deploy caused errors until it was rolled back; a later, unrelated latency
+    incident must not be attributed to it just because it still sits in the lookback window."""
+    now = datetime.now(timezone.utc)
+    fault = now - timedelta(seconds=60)
+    stale = commit_edit(go_repo, "services/orders/payments_client.go", "return callPayments(amount)",
+                        "return callPaymentsNoRetry(amount)", "orders: stop retrying payments calls")
+    rollback = LocalGitRepo(go_repo).commit(f"{stale}^").sha
+    record(session_factory, "orders", stale, fault - timedelta(minutes=20))
+    record(session_factory, "orders", rollback, fault - timedelta(minutes=10))
+    prom = FakeProm()
+    for svc in ("payments", "orders", "gateway"):
+        prom.set(svc, base_p95=0.18, fault_at=fault, fault_p95=1.8)
+    prom.episode("orders", fault - timedelta(minutes=20), fault - timedelta(minutes=10), err=0.25, p95=0.18)
+    prom.set("inventory")
+    db_span = {"traceID": "t1", "processes": {"p1": {"serviceName": "payments"}}, "spans": [
+        {"processID": "p1", "operationName": "POST /charges", "startTime": 0, "duration": 1_800_000,
+         "tags": [{"key": "span.kind", "value": "server"}]},
+        {"processID": "p1", "operationName": "query SELECT payments", "startTime": 10, "duration": 1_700_000,
+         "tags": [{"key": "db.system.name", "value": "postgresql"}, {"key": "span.kind", "value": "client"}]}]}
+    backends = make_backends(session_factory, go_repo, prom, FakeLoki(), FakeJaeger(traces=[db_span] * 5))
+    with session_factory() as s:
+        index_runbooks(s, RUNBOOKS, backends.embedder)
+        actions = process_payload(s, AMPayload(status="firing", alerts=[
+            alert("payments", "latency_p95", fault + timedelta(seconds=25), 1.8),
+            alert("orders", "latency_p95", fault + timedelta(seconds=26), 1.8)]), TARGET.topology)
+    inv_id = run_investigation(actions[0]["incident_id"], backends)
+    with session_factory() as s:
+        inv = s.get(Investigation, inv_id)
+        assert inv.status == "completed", inv.error
+        ranking = inv.result["ranking"]
+        assert stale not in [c["sha"] for c in ranking["ranked"]]
+        assert ranking["verdict"] == "no_code_change_likely"
+        assert any(stale[:8] in g and "replaced" in g for g in inv.result["gaps"])
+
+
 def test_non_code_incident_not_attributed_and_slack_failure_recorded(session_factory, go_repo):
     now = datetime.now(timezone.utc)
     fault = now - timedelta(seconds=60)

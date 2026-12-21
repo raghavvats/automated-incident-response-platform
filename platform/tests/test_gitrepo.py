@@ -59,3 +59,13 @@ def test_local_repo_history_and_changes(go_repo):
     assert repo.blame_line("HEAD", "services/payments/charge.go", changed) == sha
     untouched = line_of(go_repo, "services/payments/charge.go", "func computeCharge")
     assert repo.blame_line("HEAD", "services/payments/charge.go", untouched) != sha
+
+
+def test_contains_follows_ancestry(go_repo):
+    repo = LocalGitRepo(go_repo)
+    first = commit_edit(go_repo, "services/gateway/cache.go", "cacheTTLSeconds = 30", "cacheTTLSeconds = 45", "ttl")
+    second = commit_edit(go_repo, "services/inventory/catalog.go", '"a", "b"', '"a", "b", "c"', "catalog")
+    base = repo.commit(f"{first}^").sha
+    assert repo.contains(second, first) is True
+    assert repo.contains(base, first) is False
+    assert repo.contains(second, "0" * 40) is None

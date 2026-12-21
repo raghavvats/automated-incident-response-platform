@@ -213,6 +213,14 @@ class LocalGitRepo:
         out = self._git("rev-list", "-1", f"--before={when.isoformat()}", "HEAD").strip()
         return out or None
 
+    def contains(self, rev: str, sha: str) -> bool | None:
+        """Whether `rev` includes commit `sha` in its history; None when it cannot be determined."""
+        res = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(self.path), "merge-base", "--is-ancestor", sha, rev],
+            capture_output=True, text=True, check=False,
+        )
+        return {0: True, 1: False}.get(res.returncode)
+
     def blame_line(self, rev: str, path: str, line: int) -> str | None:
         try:
             out = self._git("blame", "--porcelain", "-L", f"{line},{line}", rev, "--", path)
@@ -251,6 +259,15 @@ class GitHubRepo(LocalGitRepo):
 
     def revision_at(self, when: datetime) -> str | None:
         return None
+
+    def contains(self, rev: str, sha: str) -> bool | None:
+        try:
+            resp = self.http.get(f"/repos/{self.repo}/compare/{sha}...{rev}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        return {"ahead": True, "identical": True, "behind": False, "diverged": False}.get(resp.json().get("status"))
 
     def blame_line(self, rev: str, path: str, line: int) -> str | None:
         return None  # REST API has no blame endpoint; the engine falls back to line proximity

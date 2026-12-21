@@ -22,16 +22,24 @@ class FakeProm:
     def __init__(self, rps: float = 8.0):
         self.rps = rps
         self.services: dict[str, dict] = {}
+        self.episodes: dict[str, list[tuple[float, float, float, float]]] = {}
 
     def set(self, service: str, base_err=0.0, base_p95=0.05, fault_at: datetime | None = None,
             fault_err=0.0, fault_p95=None):
         self.services[service] = {"base_err": base_err, "base_p95": base_p95, "fault_at": fault_at,
                                   "fault_err": fault_err, "fault_p95": fault_p95 or base_p95}
 
+    def episode(self, service: str, start: datetime, end: datetime, err: float, p95: float = 0.05):
+        """A temporary degraded regime that ends, e.g. a bad deploy later replaced."""
+        self.episodes.setdefault(service, []).append((start.timestamp(), end.timestamp(), err, p95))
+
     def _state(self, svc: str, t: float) -> tuple[float, float]:
         s = self.services.get(svc)
         if s is None:
             return 0.0, 0.05
+        for start, end, err, p95 in self.episodes.get(svc, []):
+            if start <= t < end:
+                return err, p95
         if s["fault_at"] is not None and t >= s["fault_at"].timestamp():
             return s["fault_err"], s["fault_p95"]
         return s["base_err"], s["base_p95"]

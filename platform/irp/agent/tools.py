@@ -545,10 +545,28 @@ def build_candidates(ctx: ToolContext, lookback_s: float) -> list[CandidateCommi
     all_times = sorted({d.deployed_at for d in deps})
     bcfg = cfg["behavioral"]
     onset = ctx.onset()["onset"]
+    cutoff = onset + timedelta(seconds=cfg["temporal"]["onset_grace_s"])
+    live: dict[str, str] = {}
+    for d in deps:
+        if d.deployed_at <= cutoff:
+            live[d.service] = d.sha
     candidates = []
+    replaced = []
     for sha, ds in by_sha.items():
-        deployed_at = min(d.deployed_at for d in ds)
-        services = sorted({d.service for d in ds})
+        # a deploy ships the commit's ancestors too, so a later deploy only replaces this commit
+        # when the revision it brought in does not contain it
+        running = {d.service: d.deployed_at for d in ds if d.deployed_at <= cutoff
+                   and (live[d.service] == sha or not git or git.contains(live[d.service], sha) is not False)}
+        after = [d for d in ds if d.deployed_at > cutoff]
+        if not running and not after:
+            replaced.append(sha)
+            continue
+        if running:
+            deployed_at = min(running.values())
+            services = sorted(running)
+        else:
+            deployed_at = min(d.deployed_at for d in after)
+            services = sorted({d.service for d in after})
         try:
             commit = git.commit(sha) if git else None
             changes = git.file_changes(sha) if git else []
@@ -597,6 +615,9 @@ def build_candidates(ctx: ToolContext, lookback_s: float) -> list[CandidateCommi
             changes=[FileChangeIn(**ch.__dict__) for ch in changes],
             behavior=behavior,
         ))
+    if replaced:
+        ctx.note_gap(f"{len(replaced)} commit(s) excluded from ranking because a later deploy replaced them "
+                     f"before onset: " + ", ".join(s[:8] for s in replaced))
     return candidates
 
 
