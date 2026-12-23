@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import statistics
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from irp.ranking.types import BehaviorObservation, ExceptionSignature, StackFrame
-from irp.telemetry.clients import PrometheusClient
+from irp.telemetry.clients import PrometheusClient, TelemetryUnavailable
 
 FRAME_RE = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
 # Go: "pkg.(*T).method(args)" on one line, "\t/abs/path/file.go:123 +0x1f" on the next
@@ -32,6 +33,72 @@ REQS = 'sum(increase(http_requests_total{{service="{svc}"}}[{w}]))'
 ERRS = 'sum(increase(http_requests_total{{service="{svc}",status=~"5.."}}[{w}]))'
 
 
+@dataclass(frozen=True)
+class MetricSchema:
+    """PromQL templates for one telemetry convention (standard HTTP, OTel spanmetrics, etc.)."""
+
+    name: str
+    err_ratio: str
+    p95: str
+    reqs: str
+    errs: str
+
+
+DEFAULT_HTTP_SCHEMA = MetricSchema(
+    name="http_requests",
+    err_ratio=ERR_RATIO,
+    p95=P95,
+    reqs=REQS,
+    errs=ERRS,
+)
+
+# OpenTelemetry Collector spanmetrics connector (used by Astronomy Shop and OTel demos).
+OTEL_SPANMETRICS_SCHEMA = MetricSchema(
+    name="otel_spanmetrics",
+    err_ratio=(
+        '(sum(increase(traces_spanmetrics_calls_total{{service_name="{svc}",status_code="STATUS_CODE_ERROR"}}[{w}])) or vector(0)) '
+        '/ sum(increase(traces_spanmetrics_calls_total{{service_name="{svc}"}}[{w}]))'
+    ),
+    p95=(
+        'histogram_quantile(0.95, sum by (le) '
+        '(increase(traces_spanmetrics_duration_milliseconds_bucket{{service_name="{svc}"}}[{w}]))) / 1000'
+    ),
+    reqs='sum(increase(traces_spanmetrics_calls_total{{service_name="{svc}"}}[{w}]))',
+    errs='sum(increase(traces_spanmetrics_calls_total{{service_name="{svc}",status_code="STATUS_CODE_ERROR"}}[{w}]))',
+)
+
+OTEL_CALLS_SCHEMA = MetricSchema(
+    name="otel_calls",
+    err_ratio=(
+        '(sum(increase(calls_total{{service_name="{svc}",status_code="STATUS_CODE_ERROR"}}[{w}])) or vector(0)) '
+        '/ sum(increase(calls_total{{service_name="{svc}"}}[{w}]))'
+    ),
+    p95=(
+        'histogram_quantile(0.95, sum by (le) '
+        '(increase(duration_milliseconds_bucket{{service_name="{svc}"}}[{w}]))) / 1000'
+    ),
+    reqs='sum(increase(calls_total{{service_name="{svc}"}}[{w}]))',
+    errs='sum(increase(calls_total{{service_name="{svc}",status_code="STATUS_CODE_ERROR"}}[{w}]))',
+)
+
+
+def discover_metric_schema(prom: PrometheusClient | None) -> MetricSchema:
+    """Inspect Prometheus metric names and pick the matching request/span schema."""
+    if prom is None or not hasattr(prom, "metric_names"):
+        return DEFAULT_HTTP_SCHEMA
+    try:
+        names = set(prom.metric_names())
+    except TelemetryUnavailable:
+        return DEFAULT_HTTP_SCHEMA
+    if "http_requests_total" in names:
+        return DEFAULT_HTTP_SCHEMA
+    if "traces_spanmetrics_calls_total" in names:
+        return OTEL_SPANMETRICS_SCHEMA
+    if "calls_total" in names:
+        return OTEL_CALLS_SCHEMA
+    return DEFAULT_HTTP_SCHEMA
+
+
 def utc(ts: float) -> datetime:
     return datetime.fromtimestamp(ts, tz=timezone.utc)
 
@@ -42,29 +109,38 @@ def _quantile(vals: list[float], q: float) -> float:
 
 
 def detect_onset(
-    prom: PrometheusClient, service: str, mode: str, alert_start: datetime, lookback_s: int = 600,
+    prom: PrometheusClient,
+    service: str,
+    mode: str,
+    alert_start: datetime,
+    lookback_s: int = 600,
     until: datetime | None = None,
+    schema: MetricSchema | None = None,
 ) -> dict:
     """Find when the anomaly began for a service by scanning back from the alert start.
 
     `until` caps the telemetry window so no sample after the investigation clock is read.
-    Returns {"onset": datetime|None, "baseline": float|None, "threshold": float|None, "series": [...]}.
+    Returns {"onset": datetime|None, "baseline": float|None, "threshold": float|None,
+             "series": [...], "promql": str}.
     """
-    expr = (ERR_RATIO if mode == "error" else P95).format(svc=service, w="15s")
+    active = schema or DEFAULT_HTTP_SCHEMA
+    step = max(5, lookback_s // 240)
+    win = "15s" if lookback_s <= 1800 else f"{max(60, step)}s"
+    expr = (active.err_ratio if mode == "error" else active.p95).format(svc=service, w=win)
     start = alert_start - timedelta(seconds=lookback_s)
     end = alert_start + timedelta(seconds=30)
     if until is not None:
         end = min(end, until)
-    rows = prom.query_range(expr, start, end, step=5)
+    rows = prom.query_range(expr, start, end, step=step)
     if not rows or not rows[0][1]:
-        return {"onset": None, "baseline": None, "threshold": None, "series": []}
+        return {"onset": None, "baseline": None, "threshold": None, "series": [], "promql": expr}
     pts = rows[0][1]
-    base_cutoff = (alert_start - timedelta(seconds=180)).timestamp()
+    base_cutoff = (alert_start - timedelta(seconds=max(180, lookback_s // 4))).timestamp()
     base_vals = [v for t, v in pts if t <= base_cutoff] or [v for t, v in pts[: max(1, len(pts) // 3)]]
     # A low quantile rather than the median: the lookback may contain an earlier incident.
     baseline = _quantile(base_vals, 0.2) if base_vals else 0.0
     at = alert_start.timestamp()
-    alert_vals = [v for t, v in pts if at - 20 <= t <= at + 30] or [v for _, v in pts[-6:]]
+    alert_vals = [v for t, v in pts if at - max(20, step * 2) <= t <= at + 30] or [v for _, v in pts[-6:]]
     level = statistics.median(alert_vals)
     floor = max(0.05, baseline + 0.02) if mode == "error" else max(0.25, baseline * 1.5)
     # Halfway between normal and the alerting level marks the transition.
@@ -85,13 +161,14 @@ def detect_onset(
             if gaps > 1:
                 break
         j -= 1
-    # increase() over a 15s window first crosses the threshold shortly after the change
-    onset = utc(pts[onset_idx][0] - 5) if onset_idx is not None else None
+    # increase() over a window first crosses the threshold shortly after the change
+    onset = utc(pts[onset_idx][0] - step) if onset_idx is not None else None
     return {
         "onset": onset,
         "baseline": baseline,
         "threshold": threshold,
         "series": [(round(t), round(v, 4)) for t, v in pts],
+        "promql": expr,
     }
 
 

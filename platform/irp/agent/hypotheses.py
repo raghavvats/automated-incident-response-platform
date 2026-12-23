@@ -102,6 +102,22 @@ def build_hypotheses(ctx: ToolContext) -> list[dict]:
             "evidence_ids": ev,
         })
 
+    # generalized non-commit cause ranking (complements specific database/timeout signals)
+    cause_rank = ctx.results.get("rank_root_causes")
+    if cause_rank and not code_suspected:
+        cr = cause_rank.result
+        for item in cr.get("ranked", []):
+            if item["service"] in cr.get("suspected_services", []):
+                cat = item.get("category", "service_fault")
+                mapped_cat = "configuration_change" if cat == "runtime_config_or_flag" else "downstream_dependency"
+                hyps.append({
+                    "statement": f"Service '{item['service']}' ({cat.replace('_', ' ')}) is a primary root cause",
+                    "category": mapped_cat,
+                    "support": "strong" if item["score"] >= 0.65 else "moderate",
+                    "reasoning": "; ".join(f"{f['name']}: {f['explanation']}" for f in item["features"] if f["value"] is not None),
+                    "evidence_ids": list(dict.fromkeys(list(cause_rank.evidence_ids) + list(item.get("evidence_ids") or []))),
+                })
+
     if not hyps or all(h["category"] == "no_code_change" for h in hyps):
         hyps.append({
             "statement": "Root cause undetermined from available telemetry",

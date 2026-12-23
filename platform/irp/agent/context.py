@@ -86,7 +86,16 @@ class ToolContext:
     gaps: list[str] = field(default_factory=list)
     hypotheses: list[dict] = field(default_factory=list)
     on_evidence: Callable[[EvidenceItem], None] | None = None
+    onset_lookback_s: int = 600
     _onset: dict | None = None
+    _metric_schema: Any = None
+
+    def metric_schema(self):
+        if self._metric_schema is None:
+            from irp.analysis import discover_metric_schema
+
+            self._metric_schema = discover_metric_schema(self.backends.prom)
+        return self._metric_schema
 
     def add_evidence(self, kind: str, source: str, summary: str, data: dict | None = None) -> str:
         eid = f"E{len(self.evidence) + 1}"
@@ -117,7 +126,15 @@ class ToolContext:
             ]
             for svc, mode in dict.fromkeys(targets):
                 try:
-                    res = detect_onset(self.backends.prom, svc, mode, inc.started_at, until=self.now)
+                    res = detect_onset(
+                        self.backends.prom,
+                        svc,
+                        mode,
+                        inc.started_at,
+                        lookback_s=self.onset_lookback_s,
+                        until=self.now,
+                        schema=self.metric_schema(),
+                    )
                 except TelemetryUnavailable as exc:
                     self.note_gap(f"onset detection failed: {exc}")
                     continue
@@ -130,7 +147,7 @@ class ToolContext:
                 f"{mode} anomaly on {svc} began ~{onset:%H:%M:%S}Z "
                 f"(baseline {res['baseline']:.3g}, threshold {res['threshold']:.3g})",
                 {"service": svc, "mode": mode, "baseline": res["baseline"], "threshold": res["threshold"],
-                 "series_tail": res["series"][-40:]},
+                 "promql": res.get("promql"), "series_tail": res["series"][-40:]},
             )
             self._onset = {"onset": onset, "method": f"metric threshold scan on {svc} {mode}",
                            "estimated": True, "evidence_id": eid}

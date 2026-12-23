@@ -101,6 +101,7 @@ class MetricsOut(ToolOutput):
       "plus time series and the detected anomaly onset.", MetricsIn)
 def get_service_metrics(ctx: ToolContext, inp: MetricsIn) -> MetricsOut:
     prom = ctx.backends.prom
+    schema = ctx.metric_schema()
     onset_info = ctx.onset()
     onset = onset_info["onset"]
     base_at = onset - timedelta(seconds=30)
@@ -109,19 +110,21 @@ def get_service_metrics(ctx: ToolContext, inp: MetricsIn) -> MetricsOut:
     def q(expr: str, at: datetime):
         return _safe(ctx, "prometheus", lambda: prom.scalar(expr, at)) if prom else None
 
-    rps_cur = q(f"{REQS.format(svc=svc, w='1m')} / 60", ctx.now)
-    rps_base = q(f"{REQS.format(svc=svc, w='5m')} / 300", base_at)
-    err_cur = q(ERR_RATIO.format(svc=svc, w="1m"), ctx.now)
-    err_base = q(ERR_RATIO.format(svc=svc, w="5m"), base_at)
-    p95_cur = q(P95.format(svc=svc, w="1m"), ctx.now)
-    p95_base = q(P95.format(svc=svc, w="5m"), base_at)
+    err_q = schema.err_ratio.format(svc=svc, w="1m")
+    p95_q = schema.p95.format(svc=svc, w="1m")
+    rps_cur = q(f"{schema.reqs.format(svc=svc, w='1m')} / 60", ctx.now)
+    rps_base = q(f"{schema.reqs.format(svc=svc, w='5m')} / 300", base_at)
+    err_cur = q(err_q, ctx.now)
+    err_base = q(schema.err_ratio.format(svc=svc, w="5m"), base_at)
+    p95_cur = q(p95_q, ctx.now)
+    p95_base = q(schema.p95.format(svc=svc, w="5m"), base_at)
     series_err, series_p95 = [], []
     if prom:
         start = onset - timedelta(minutes=inp.lookback_minutes)
-        rows = _safe(ctx, "prometheus", lambda: prom.query_range(ERR_RATIO.format(svc=svc, w="30s"), start,
+        rows = _safe(ctx, "prometheus", lambda: prom.query_range(schema.err_ratio.format(svc=svc, w="30s"), start,
                                                                   ctx.now, step=15), [])
         series_err = [(int(t), round(v, 4)) for t, v in rows[0][1]] if rows else []
-        rows = _safe(ctx, "prometheus", lambda: prom.query_range(P95.format(svc=svc, w="30s"), start,
+        rows = _safe(ctx, "prometheus", lambda: prom.query_range(schema.p95.format(svc=svc, w="30s"), start,
                                                                   ctx.now, step=15), [])
         series_p95 = [(int(t), round(v, 4)) for t, v in rows[0][1]] if rows else []
     else:
@@ -139,6 +142,7 @@ def get_service_metrics(ctx: ToolContext, inp: MetricsIn) -> MetricsOut:
     eid = ctx.add_evidence("metric", "prometheus", summary, {
         "service": svc, "error_ratio": [err_base, err_cur], "p95_s": [p95_base, p95_cur],
         "rps": [rps_base, rps_cur], "error_ratio_series": series_err, "p95_series": series_p95,
+        "promql": {"error_ratio": err_q, "p95": p95_q},
     })
     ids = [eid] + ([onset_info["evidence_id"]] if onset_info.get("evidence_id") else [])
     return MetricsOut(
@@ -222,7 +226,10 @@ def search_logs(ctx: ToolContext, inp: LogsIn) -> LogsOut:
         + (f"; top exception {excs[0].signature.exc_type} x{excs[0].signature.count}" if excs else
            "; no exceptions with stack traces")
     )
-    eid = ctx.add_evidence("logs", "loki", summary, {"query": logql, "samples": samples})
+    log_meta: dict = {"query": logql, "samples": samples}
+    if getattr(loki, "last_lucene_query", None):
+        log_meta["lucene"] = loki.last_lucene_query
+    eid = ctx.add_evidence("logs", "opensearch" if "lucene" in log_meta else "loki", summary, log_meta)
     out = LogsOut(service=inp.service, matched=len(entries), truncated=len(entries) >= inp.limit,
                   exceptions=excs, samples=samples, summary=summary,
                   evidence_ids=[eid] + [e.evidence_id for e in excs])
@@ -285,8 +292,10 @@ def retrieve_distributed_traces(ctx: ToolContext, inp: TracesIn) -> TracesOut:
     summary = f"{summ['trace_count']} traces for {inp.service}" + (
         "; " + "; ".join(findings[:3]) if findings else "; no notable span anomalies"
     )
+    trace_ids = [t.get("traceID") for t in traces if isinstance(t, dict) and t.get("traceID")][:10]
     eid = ctx.add_evidence("traces", "jaeger", summary, {**summ, "findings": findings,
-                                                          "errors_only": inp.errors_only})
+                                                          "errors_only": inp.errors_only,
+                                                          "trace_ids": trace_ids})
     out = TracesOut(service=inp.service, trace_count=summ["trace_count"], operations=summ["operations"],
                     slowest=summ["slowest"], findings=findings, summary=summary, evidence_ids=[eid])
     ctx.results[f"traces:{inp.service}"] = out
@@ -743,8 +752,99 @@ def publish_slack_notification(ctx: ToolContext, inp: SlackIn) -> SlackOut:
     return SlackOut(**res, summary=f"slack: {res['mode']} ({res['detail']})")
 
 
+class CauseRankIn(BaseModel):
+    pass
+
+
+class CauseRankOut(ToolOutput):
+    result: dict
+
+
+@tool(
+    "rank_root_causes",
+    "Rank anomalous services and non-commit root-cause candidates from metrics, traces, logs and topology. "
+    "Use alongside or instead of rank_suspect_commits when no recent code deployment is responsible.",
+    CauseRankIn,
+)
+def rank_root_causes(ctx: ToolContext, inp: CauseRankIn) -> CauseRankOut:
+    from irp.ranking.causes import CauseCandidate, rank_causes
+
+    topo = current_topology(ctx)
+    services = list(dict.fromkeys([ctx.incident.service, *ctx.incident.affected_services]))
+    candidates: list[CauseCandidate] = []
+    for svc in services:
+        err_ratio, p95_s, trace_errs, log_errs = None, None, 0, 0
+        trace_ids: list[str] = []
+        log_queries: list[str] = []
+        promql_queries: list[str] = []
+        ev_ids: list[str] = []
+        onset = None
+        runtime_signal = None
+        category = "service_fault"
+
+        for eid, item in ctx.evidence.items():
+            d = item.data or {}
+            if item.kind == "metric" and d.get("service") == svc:
+                ev_ids.append(eid)
+                if isinstance(d.get("error_ratio"), list) and len(d["error_ratio"]) >= 2:
+                    err_ratio = d["error_ratio"][1]
+                if isinstance(d.get("p95_s"), list) and len(d["p95_s"]) >= 2:
+                    p95_s = d["p95_s"][1]
+                if isinstance(d.get("promql"), dict):
+                    promql_queries.extend(v for v in d["promql"].values() if v)
+                elif isinstance(d.get("promql"), str):
+                    promql_queries.append(d["promql"])
+            elif item.kind == "traces" and svc in item.summary:
+                ev_ids.append(eid)
+                trace_ids.extend(d.get("trace_ids") or [])
+                for op in d.get("operations") or []:
+                    trace_errs += int(op.get("errors") or 0)
+            elif item.kind == "logs" and svc in item.summary:
+                ev_ids.append(eid)
+                if d.get("lucene"):
+                    log_queries.append(d["lucene"])
+                elif d.get("query"):
+                    log_queries.append(d["query"])
+                for sample in d.get("samples") or []:
+                    msg = str(sample.get("msg") or "").lower()
+                    if any(k in msg for k in ("flag", "feature", "config", "toggle")):
+                        runtime_signal = f"runtime config/flag log signal on {svc}"
+                        category = "runtime_config_or_flag"
+                        break
+            elif item.kind == "exception" and (d.get("signature") or {}).get("service") == svc:
+                ev_ids.append(eid)
+                log_errs += int((d.get("signature") or {}).get("count") or 1)
+
+        if ctx._onset and ctx._onset.get("onset"):
+            onset = ctx._onset["onset"]
+
+        candidates.append(CauseCandidate(
+            service=svc,
+            category=category,
+            onset=onset,
+            error_ratio=err_ratio,
+            p95_s=p95_s,
+            trace_error_count=trace_errs,
+            trace_ids=list(dict.fromkeys(trace_ids))[:5],
+            log_error_count=log_errs,
+            log_queries=list(dict.fromkeys(log_queries))[:3],
+            promql_queries=list(dict.fromkeys(promql_queries))[:3],
+            runtime_signal=runtime_signal,
+            evidence_ids=list(dict.fromkeys(ev_ids)),
+        ))
+
+    res = rank_causes(candidates, topo)
+    eid = ctx.add_evidence("cause_ranking", "engine", f"{res.verdict}: {res.verdict_reason}",
+                           res.model_dump(mode="json"))
+    out = CauseRankOut(result=res.model_dump(mode="json"), summary=f"{res.verdict}: {res.verdict_reason}",
+                       evidence_ids=[eid])
+    ctx.results["rank_root_causes"] = out
+    return out
+
+
 AGENT_TOOLS = [
     "get_service_metrics", "search_logs", "retrieve_distributed_traces", "get_service_dependencies",
     "get_recent_deployments", "get_commit_history", "get_commit_diff", "rank_suspect_commits",
-    "retrieve_runbooks", "estimate_user_impact", "generate_incident_brief", "publish_slack_notification",
+    "rank_root_causes", "retrieve_runbooks", "estimate_user_impact", "generate_incident_brief",
+    "publish_slack_notification",
 ]

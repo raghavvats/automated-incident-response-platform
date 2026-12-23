@@ -30,9 +30,14 @@ ENV_READY_FILE = "/tmp/env-ready"  # written by the ORCA entrypoint once service
 # Defaults for the task network. Override with `extra_env` if the snapshot exposes other names.
 CONTAINER_ENV = {
     "DATABASE_URL": f"sqlite:///{CONTAINER_ROOT}/irp.db",
+    "GRAFANA_URL": "http://frontend-proxy:8080/grafana",
+    "GRAFANA_USER": "admin",
+    "GRAFANA_PASSWORD": "admin",
     "PROMETHEUS_URL": "http://prometheus:9090",
+    "OPENSEARCH_URL": "http://opensearch:9200",
     "JAEGER_URL": "http://jaeger:16686",
-    "LOKI_URL": "",  # ORCA logs are in OpenSearch; the log tool reports itself unavailable
+    "LOKI_URL": "",
+    "ORCA_LOOKBACK_S": "86400",
     "TARGET_PROFILE": f"{CONTAINER_ROOT}/targets/orca-astronomy-shop.yaml",
     "RUNBOOKS_PATH": f"{CONTAINER_ROOT}/runbooks",
     "PYTHONPATH": f"{CONTAINER_ROOT}/platform",

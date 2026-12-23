@@ -211,3 +211,54 @@ def test_render_report_uses_the_model_output(tmp_path):
 
     markdown, missing = render_report(Stub(), {"task": {}})
     assert missing == [] and markdown.startswith("## Summary")
+
+
+# --- generalized telemetry, cause ranking, fail-loud crash handling ------------------------
+
+def test_discover_metric_schema_picks_otel_spanmetrics():
+    from irp.analysis import discover_metric_schema
+
+    class OtelProm:
+        def metric_names(self):
+            return ["up", "traces_spanmetrics_calls_total", "traces_spanmetrics_duration_milliseconds_bucket"]
+
+    assert discover_metric_schema(OtelProm()).name == "otel_spanmetrics"
+
+
+def test_opensearch_logql_to_lucene_and_normalization():
+    from irp.telemetry.grafana import OpenSearchLogClient, _normalize_opensearch_doc
+
+    q = OpenSearchLogClient.logql_to_lucene('{service="payment", level="error"} |= "flag"')
+    assert 'service.name:"payment"' in q and "severity_text:ERROR" in q and '"flag"' in q
+
+    doc = _normalize_opensearch_doc({
+        "@timestamp": "2026-04-02T13:00:00Z",
+        "resource": {"service.name": "payment"},
+        "severity_text": "ERROR",
+        "body": "feature flag paymentFailure enabled",
+    })
+    assert doc["service"] == "payment" and doc["level"] == "error" and doc["_ts_ns"] > 0
+
+
+def test_generalized_cause_ranking_prefers_deeper_earlier_service():
+    from irp.ranking.causes import CauseCandidate, rank_causes
+    from irp.topology import Topology
+
+    t0 = datetime(2026, 4, 2, 13, 0, tzinfo=timezone.utc)
+    topo = Topology(edges=[("frontend", "checkout"), ("checkout", "payment")])
+    res = rank_causes([
+        CauseCandidate(service="frontend", onset=t0 + timedelta(seconds=60), error_ratio=0.4),
+        CauseCandidate(service="payment", category="runtime_config_or_flag", onset=t0,
+                       error_ratio=0.8, log_error_count=12, runtime_signal="flag enabled",
+                       trace_error_count=5, trace_ids=["abc123"]),
+    ], topo)
+    assert res.verdict == "root_cause_identified"
+    assert res.ranked[0].service == "payment"
+    assert res.suspected_services == ["payment"]
+
+
+def test_fail_loud_report_removes_empty_precreated_file(tmp_path):
+    report = tmp_path / "report.md"
+    report.write_text("")
+    driver._fail_loud_report(report, "TelemetryUnavailable: boom")
+    assert not report.exists()

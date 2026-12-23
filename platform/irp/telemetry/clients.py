@@ -62,6 +62,12 @@ class PrometheusClient:
             out.append((row["metric"], pts))
         return out
 
+    def label_values(self, label: str) -> list[str]:
+        return list(self._get(f"/api/v1/label/{label}/values", {}))
+
+    def metric_names(self) -> list[str]:
+        return self.label_values("__name__")
+
 
 class LokiClient:
     def __init__(self, base_url: str, timeout: float = 15):

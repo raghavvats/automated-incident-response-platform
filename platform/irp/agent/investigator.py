@@ -221,7 +221,12 @@ def llm_narrative(ctx: ToolContext, llm, rec: Recorder) -> dict:
 
 # --- entrypoint -------------------------------------------------------------------------
 
-def run_investigation(incident_id: str, backends: Backends, now: datetime | None = None) -> int:
+def run_investigation(
+    incident_id: str,
+    backends: Backends,
+    now: datetime | None = None,
+    onset_lookback_s: int = 600,
+) -> int:
     """Investigate an incident and return the investigation id.
 
     `now` is the investigation clock: telemetry is read up to it and never beyond. It defaults to
@@ -241,7 +246,8 @@ def run_investigation(incident_id: str, backends: Backends, now: datetime | None
         s.flush()
         inv_id = inv.id
     rec = Recorder(backends, inv_id)
-    ctx = ToolContext(incident=snap, backends=backends, investigation_id=inv_id, on_evidence=rec.evidence)
+    ctx = ToolContext(incident=snap, backends=backends, investigation_id=inv_id, on_evidence=rec.evidence,
+                      onset_lookback_s=onset_lookback_s)
     if now is not None:
         ctx.now = now
     ctx.now = min(ctx.now, snap.started_at + timedelta(seconds=settings.analysis_horizon_s))
@@ -253,6 +259,12 @@ def run_investigation(incident_id: str, backends: Backends, now: datetime | None
         if "rank_suspect_commits" not in ctx.results:
             rec.step("reasoning", "rank_suspect_commits not yet run; running it to complete the brief")
             call_tool(ctx, rec, "rank_suspect_commits", {})
+        rank_out = ctx.results.get("rank_suspect_commits")
+        if "rank_root_causes" not in ctx.results and (
+            backends.git is None or (rank_out and rank_out.result.verdict != "code_change_suspected")
+        ):
+            rec.step("reasoning", "no code change suspected; running generalized rank_root_causes")
+            call_tool(ctx, rec, "rank_root_causes", {})
         llm_hyps = list(ctx.hypotheses)
         rule_hyps = build_hypotheses(ctx)
         merged = rule_hyps + [h for h in llm_hyps if h["statement"] not in {r["statement"] for r in rule_hyps}]
@@ -289,9 +301,11 @@ def run_investigation(incident_id: str, backends: Backends, now: datetime | None
         inv.cost_usd = round(llm.usage.cost_usd, 6)
         emb_tokens = getattr(backends.embedder, "tokens_used", 0) - emb_tokens_before
         rank = ctx.results.get("rank_suspect_commits")
+        cause_rank = ctx.results.get("rank_root_causes")
         inv.result = _jsonable({
             "onset": ctx.onset()["onset"] if ctx._onset else None,
             "ranking": rank.result.model_dump(mode="json") if rank else None,
+            "cause_ranking": cause_rank.result if cause_rank else None,
             "baseline_most_recent": rank.baseline_most_recent if rank else [],
             "hypotheses": ctx.hypotheses,
             "runbooks": [{k: r[k] for k in ("citation", "runbook_id", "section", "similarity")}
