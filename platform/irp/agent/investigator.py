@@ -221,7 +221,13 @@ def llm_narrative(ctx: ToolContext, llm, rec: Recorder) -> dict:
 
 # --- entrypoint -------------------------------------------------------------------------
 
-def run_investigation(incident_id: str, backends: Backends) -> int:
+def run_investigation(incident_id: str, backends: Backends, now: datetime | None = None) -> int:
+    """Investigate an incident and return the investigation id.
+
+    `now` is the investigation clock: telemetry is read up to it and never beyond. It defaults to
+    wall-clock time, which is right for live alerts. Replays of recorded incidents pass the time
+    the incident was reported at, so the analysis cannot see later data.
+    """
     settings = backends.settings
     llm = backends.chat_factory()
     with backends.session_factory() as s:
@@ -236,6 +242,8 @@ def run_investigation(incident_id: str, backends: Backends) -> int:
         inv_id = inv.id
     rec = Recorder(backends, inv_id)
     ctx = ToolContext(incident=snap, backends=backends, investigation_id=inv_id, on_evidence=rec.evidence)
+    if now is not None:
+        ctx.now = now
     ctx.now = min(ctx.now, snap.started_at + timedelta(seconds=settings.analysis_horizon_s))
     emb_tokens_before = getattr(backends.embedder, "tokens_used", 0)
     t0 = time.perf_counter()

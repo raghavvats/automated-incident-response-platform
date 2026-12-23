@@ -1,0 +1,52 @@
+# ORCA-bench target: OpenTelemetry Astronomy Shop (feature-flag faults, snapshot telemetry).
+#
+# UNVERIFIED: the call graph below is reconstructed from the public Astronomy Shop architecture,
+# not from a live ORCA snapshot. Check it against the snapshot's Jaeger dependencies before
+# trusting topology-based results (primary-service election depends on it).
+name: orca-astronomy-shop
+
+source:
+  service_dir: src             # per-service code lives in src/<service>/
+  shared_prefixes: []
+  stack_path_prefix: ""
+  repo_path_prefix: ""
+
+exceptions:
+  wrapper_types: []
+
+alerting:
+  rule_for_s: 60               # no Alertmanager rules in ORCA; used only as a fallback onset
+
+edge_service: frontend-proxy   # user-facing entry point for impact estimation
+datastores: [valkey-cart, kafka, postgresql]
+
+topology:
+  edges:
+    - [frontend-proxy, frontend]
+    - [frontend-proxy, image-provider]
+    - [frontend, ad]
+    - [frontend, cart]
+    - [frontend, checkout]
+    - [frontend, currency]
+    - [frontend, product-catalog]
+    - [frontend, recommendation]
+    - [frontend, shipping]
+    - [recommendation, product-catalog]
+    - [cart, valkey-cart]
+    - [checkout, cart]
+    - [checkout, currency]
+    - [checkout, email]
+    - [checkout, payment]
+    - [checkout, product-catalog]
+    - [checkout, shipping]
+    - [checkout, kafka]
+    - [shipping, quote]
+    - [kafka, accounting]
+    - [kafka, fraud-detection]
+    - [accounting, postgresql]
+    - [ad, flagd]
+    - [cart, flagd]
+    - [checkout, flagd]
+    - [payment, flagd]
+    - [product-catalog, flagd]
+    - [recommendation, flagd]

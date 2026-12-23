@@ -117,7 +117,7 @@ class ToolContext:
             ]
             for svc, mode in dict.fromkeys(targets):
                 try:
-                    res = detect_onset(self.backends.prom, svc, mode, inc.started_at)
+                    res = detect_onset(self.backends.prom, svc, mode, inc.started_at, until=self.now)
                 except TelemetryUnavailable as exc:
                     self.note_gap(f"onset detection failed: {exc}")
                     continue

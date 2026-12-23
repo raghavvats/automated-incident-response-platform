@@ -42,15 +42,19 @@ def _quantile(vals: list[float], q: float) -> float:
 
 
 def detect_onset(
-    prom: PrometheusClient, service: str, mode: str, alert_start: datetime, lookback_s: int = 600
+    prom: PrometheusClient, service: str, mode: str, alert_start: datetime, lookback_s: int = 600,
+    until: datetime | None = None,
 ) -> dict:
     """Find when the anomaly began for a service by scanning back from the alert start.
 
+    `until` caps the telemetry window so no sample after the investigation clock is read.
     Returns {"onset": datetime|None, "baseline": float|None, "threshold": float|None, "series": [...]}.
     """
     expr = (ERR_RATIO if mode == "error" else P95).format(svc=service, w="15s")
     start = alert_start - timedelta(seconds=lookback_s)
     end = alert_start + timedelta(seconds=30)
+    if until is not None:
+        end = min(end, until)
     rows = prom.query_range(expr, start, end, step=5)
     if not rows or not rows[0][1]:
         return {"onset": None, "baseline": None, "threshold": None, "series": []}
